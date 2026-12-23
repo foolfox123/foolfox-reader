@@ -1,0 +1,985 @@
+package com.foolfox.reader.ui.reader
+
+import android.content.ActivityNotFoundException
+import android.content.Intent
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.provider.AlarmClock
+import android.view.ViewConfiguration
+import android.widget.Toast
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.Easing
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.abs
+import kotlin.math.exp
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.foolfox.reader.data.BookEntity
+import com.foolfox.reader.data.FontRepository
+import com.foolfox.reader.ui.shelf.ShelfAuthGate
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+// —— 对齐 AnyView 横向平移松手动画：Android Scroller 默认 ViscousFluidInterpolator ——
+private const val VISCOUS_FLUID_SCALE = 8.0f
+private const val VISCOUS_FLUID_START = 0.36787944117f // 1/e == exp(-1)
+
+private fun viscousFluidRaw(t: Float): Float {
+    var x = t * VISCOUS_FLUID_SCALE
+    if (x < 1.0f) {
+        x -= (1.0f - exp(-x.toDouble())).toFloat()
+    } else {
+        x = 1.0f - exp(1.0f - x.toDouble()).toFloat()
+        x = VISCOUS_FLUID_START + x * (1.0f - VISCOUS_FLUID_START)
+    }
+    return x
+}
+
+private val VISCOUS_FLUID_NORMALIZE = 1.0f / viscousFluidRaw(1.0f)
+
+/** 与 Android Scroller 默认插值器一致的缓动，AnyView 拖动松手即走此曲线。 */
+private val ViscousFluidEasing = Easing { t ->
+    (VISCOUS_FLUID_NORMALIZE * viscousFluidRaw(t)).coerceIn(0f, 1f)
+}
+
+/** 阅读页：仿 Anyview 五分区点击立即切页（无动画）+ 底部信息栏 + 设置菜单。 */
+@Composable
+fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
+    val context = LocalContext.current
+    // 按书籍 id 区分 ViewModel：返回书架再进另一本时重建实例，避免仍显示第一本书。
+    val vm: ReaderViewModel = viewModel(
+        key = book.id.toString(),
+        factory = ReaderViewModel.Factory(
+            context,
+            book,
+            ReaderPrefs.fontSize(context),
+            ReaderPrefs.lineSpacing(context),
+            ReaderPrefs.margin(context),
+            ReaderPrefs.fontItem(context),
+            ReaderPrefs.fontBold(context),
+        )
+    )
+    val pages by vm.pages.collectAsState()
+    val pageIndex by vm.pageIndex.collectAsState()
+    val chapterIndex by vm.chapterIndex.collectAsState()
+    val chapters by vm.chapters.collectAsState()
+    val error by vm.error.collectAsState()
+    val searchHits by vm.searchHits.collectAsState()
+
+    var menuVisible by remember { mutableStateOf(false) }
+    var panel by remember { mutableStateOf<ReaderPanel?>(null) }
+    // 阅读设置从 SharedPreferences 恢复（字号/边距/行距/主题/字体/音量键开关）
+    // 当前阅读配色方案（主题 = 背景色 + 文字色的搭配）
+    var theme by remember { mutableStateOf(ReaderPrefs.theme(context)) }
+    // 进入主题面板前的主题快照：点返回箭头取消时恢复到它
+    var themeBeforePanel by remember { mutableStateOf(theme) }
+    // 正文字号（字体面板可调）；进入字体面板前的快照用于取消恢复
+    var fontSize by remember { mutableStateOf(ReaderPrefs.fontSize(context)) }
+    var fontSizeBeforePanel by remember { mutableStateOf(fontSize) }
+    // 正文左右边距(dp)与行距增量(sp)（更多面板可调）；快照用于取消恢复
+    var leftMargin by remember { mutableStateOf(ReaderPrefs.margin(context)) }
+    var lineSpacingExtra by remember { mutableStateOf(ReaderPrefs.lineSpacing(context)) }
+    var marginBeforePanel by remember { mutableStateOf(leftMargin) }
+    var spacingBeforePanel by remember { mutableStateOf(lineSpacingExtra) }
+    // 当前正文字体项（默认系统 Serif）；进入字体面板前的快照用于取消恢复
+    var fontItem by remember { mutableStateOf(ReaderPrefs.fontItem(context)) }
+    var fontItemBeforePanel by remember { mutableStateOf(fontItem) }
+    // 字体面板内的实时预览字体项；字体列表在进入面板时重新扫描
+    var fontPreview by remember { mutableStateOf(fontItem) }
+    var fontList by remember { mutableStateOf<List<FontRepository.FontItem>>(emptyList()) }
+    // 字体加粗：fontBold 为正文实际生效态；boldPreview 仅用于「选择字体」面板内预览，确认才落盘
+    var fontBold by remember { mutableStateOf(ReaderPrefs.fontBold(context)) }
+    var boldPreview by remember { mutableStateOf(fontBold) }
+    // 音量键翻页开关：点按即落盘，不参与面板确认/取消；面板打开时仍由遮挡保护禁用
+    var volumeKeyTurn by remember { mutableStateOf(ReaderPrefs.volumeKey(context)) }
+    val currentTypeface = remember(fontItem) { FontRepository.resolveTypeface(fontItem) }
+    val previewTypeface = remember(fontPreview) { FontRepository.resolveTypeface(fontPreview) }
+    // 面板实时预览页：参数变化时用新引擎重排，取当前阅读位置所在页
+    var previewPage by remember { mutableStateOf<RenderedPage?>(null) }
+    var searchVisible by remember { mutableStateOf(false) }
+    var statsVisible by remember { mutableStateOf(false) }
+    // 更多设置→倒计时：>100 时走加密口令验证后修改书架口令（验证通过留在阅读页，不跳转）
+    var passwordVerifyTrigger by remember { mutableIntStateOf(0) }
+    var pendingNewPassword by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val config = LocalConfiguration.current
+    val viewWpx = with(density) { config.screenWidthDp.dp.toPx().toInt() }
+
+    // —— 翻页动画 / 拖动状态 ——
+    // turnDir: 0 静止；1 下一页；-1 上一页。turnPhase: 1 点击动画；2 跟手拖动。
+    var turnDir by remember { mutableIntStateOf(0) }
+    var turnPhase by remember { mutableIntStateOf(0) }
+    var dragProgress by remember { mutableFloatStateOf(0f) }
+    // 翻页期间展示的两页数据；两页直接走与静止页相同的硬件加速 Canvas，
+    // 避免离屏软件 Canvas 对部分自定义字体（如 PingFang Heavy）回退默认字体。
+    var turnPages by remember { mutableStateOf<Pair<RenderedPage, RenderedPage>?>(null) }
+    val turnProgress = remember { Animatable(0f) }
+    var turnJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var turnPending by remember { mutableStateOf(false) }
+
+    val bgColor = theme.background
+    val fgColor = theme.foreground
+
+    val page = pages.getOrNull(pageIndex)
+
+    // 面板参数（字号/边距/行距/预览字体）变化时，同步用新引擎重排当前阅读位置所在页。
+    // 字体面板只预览字面、不改字号，故用 fontPreview；其余面板用已确认的 fontItem。
+    LaunchedEffect(panel, fontSize, lineSpacingExtra, leftMargin, fontPreview, fontBold, boldPreview) {
+        if (panel == null) return@LaunchedEffect
+        // 拖动滑块时合并连续变更，整章重排放到后台线程，避免阻塞 UI
+        delay(80L)
+        val anchor = page?.startCharOffset ?: 0L
+        val previewFont = if (panel == ReaderPanel.FONT_SELECT) fontPreview else fontItem
+        val previewBold = if (panel == ReaderPanel.FONT_SELECT) boldPreview else fontBold
+        val result = withContext(Dispatchers.Default) {
+            vm.previewLayout(fontSize, lineSpacingExtra, leftMargin, previewFont, anchor, bold = previewBold)
+        }
+        previewPage = result.firstOrNull { anchor in it.startCharOffset..it.endCharOffset }
+            ?: result.firstOrNull()
+    }
+
+    /** 当前页是否存在同章内的目标页（跨章不允许平移预渲染，交给 VM 直接切）。 */
+    fun hasTarget(dir: Int): Boolean {
+        // 直接读 VM 当前值，避免快速连点时快照未重组导致目标页判断错误
+        val target = vm.pageIndex.value + dir
+        return target in vm.pages.value.indices
+    }
+
+    /**
+     * 开始一次翻页：锁定当前页与目标页，由 TurnCanvas 直接平移两页硬件加速图层。
+     * targetOverride 用于跨章动画传入预取的相邻章目标页。
+     */
+    fun beginTurn(dir: Int, phase: Int, targetOverride: RenderedPage? = null): Boolean {
+        if (turnDir != 0) return false
+        val ps = vm.pages.value
+        val idx = vm.pageIndex.value
+        val target = targetOverride ?: (ps.getOrNull(idx + dir) ?: return false)
+        val cur = ps.getOrNull(idx) ?: return false
+        turnPages = cur to target
+        turnDir = dir
+        turnPhase = phase
+        dragProgress = 0f
+        return true
+    }
+
+    /** 翻页结束清理：解除两页引用，恢复普通正文绘制。 */
+    fun endTurn() {
+        turnPages = null
+        turnDir = 0
+        turnPhase = 0
+        dragProgress = 0f
+        turnPending = false
+    }
+
+    /**
+     * 点击翻页：同章内做 560ms 两页平移动画；跨章先预取相邻章目标页再播同一动画，
+     * 预取超时/失败则降级为直接切页。
+     * 动画中再次点击：先把当前动画立即提交到目标页，再发起新的翻页，不吞操作。
+     */
+    fun tapTurn(dir: Int) {
+        if (turnDir != 0) {
+            // 结束当前动画：立即提交到目标页
+            turnJob?.cancel()
+            val pendingDir = turnDir
+            endTurn()
+            if (pendingDir > 0) vm.nextPage() else vm.prevPage()
+        } else if (turnPending) {
+            turnJob?.cancel()
+            endTurn()
+        }
+        if (hasTarget(dir)) {
+            if (!beginTurn(dir, 1)) {
+                if (dir > 0) vm.nextPage() else vm.prevPage()
+                return
+            }
+            turnJob = scope.launch {
+                turnProgress.snapTo(0f)
+                turnProgress.animateTo(1f, animationSpec = tween(560, easing = FastOutSlowInEasing))
+                val d = turnDir
+                endTurn()
+                if (d > 0) vm.nextPage() else vm.prevPage()
+            }
+            return
+        }
+        // 跨章：异步预取相邻章目标页（最多等 350ms），拿到后播放与章内一致的平移动画
+        turnPending = true
+        turnJob = scope.launch {
+            val target = try {
+                kotlinx.coroutines.withTimeoutOrNull(350L) { vm.prepareTurnTarget(dir) }
+            } catch (e: Exception) {
+                null
+            }
+            if (target != null && beginTurn(dir, 1, target)) {
+                turnPending = false
+                turnProgress.snapTo(0f)
+                turnProgress.animateTo(1f, animationSpec = tween(560, easing = FastOutSlowInEasing))
+                val committed = vm.commitTurnTarget(dir)
+                endTurn()
+                if (!committed) {
+                    if (dir > 0) vm.nextPage() else vm.prevPage()
+                }
+            } else {
+                turnPending = false
+                if (dir > 0) vm.nextPage() else vm.prevPage()
+            }
+        }
+    }
+
+    /** 拖动结束：按位移/速度决定翻页或回弹。 */
+    fun finishDrag(velocityX: Float) {
+        if (turnDir == 0) return
+        val p = dragProgress
+        val fastFling = abs(velocityX) > 600f
+        val commit = p > 0.5f || (fastFling && ((velocityX < 0 && turnDir > 0) || (velocityX > 0 && turnDir < 0)))
+        val d = turnDir
+        // 对齐 AnyView PaperWidget.i()：时长按剩余距离线性计算（约 1 页/秒），
+        // 极短距离加 120ms 下限；曲线与 Scroller 默认 ViscousFluid 一致。
+        // 同时将 turnPhase 切回 1，让画面读取 turnProgress 而不是冻结的 dragProgress。
+        val remaining = if (commit) 1f - p else p
+        val duration = (remaining * 1000f).toInt().coerceAtLeast(120)
+        turnJob = scope.launch {
+            turnPhase = 1
+            turnProgress.snapTo(p)
+            if (commit) {
+                turnProgress.animateTo(1f, animationSpec = tween(duration, easing = ViscousFluidEasing))
+                endTurn()
+                if (d > 0) vm.nextPage() else vm.prevPage()
+            } else {
+                turnProgress.animateTo(0f, animationSpec = tween(duration, easing = ViscousFluidEasing))
+                endTurn()
+            }
+        }
+    }
+
+    // —— 音量键翻页：把当前阅读状态与翻页回调注册到桥接单例 ——
+    fun volumePrev() {
+        // 直接读 VM 实时值，避免回调绑定时捕获旧快照
+        if (vm.pageIndex.value <= 0 && vm.chapterIndex.value <= 0) {
+            Toast.makeText(context, "已经是第一页", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tapTurn(-1)
+    }
+
+    fun volumeNext() {
+        if (vm.pageIndex.value >= vm.pages.value.lastIndex &&
+            vm.chapterIndex.value >= vm.chapters.value.lastIndex
+        ) {
+            Toast.makeText(context, "已经是最后一页", Toast.LENGTH_SHORT).show()
+            return
+        }
+        tapTurn(1)
+    }
+
+    /** 长按连翻：无动画直切（560ms 平移动画跟不上 70~200ms 的加速节奏），先取消进行中的动画。 */
+    fun volumeFast(dir: Int) {
+        if (turnDir != 0 || turnPending) {
+            turnJob?.cancel()
+            endTurn()
+        }
+        // 直接读 VM 当前值判断边界，避免闭包捕获旧状态
+        val atStart = vm.pageIndex.value <= 0 && vm.chapterIndex.value <= 0
+        val atEnd = vm.pageIndex.value >= vm.pages.value.lastIndex &&
+                vm.chapterIndex.value >= vm.chapters.value.lastIndex
+        if ((dir < 0 && atStart) || (dir > 0 && atEnd)) return
+        if (dir > 0) vm.nextPage() else vm.prevPage()
+    }
+
+    // 阅读统计会话由 AppNavigation 统一管理（双状态驱动），此处只负责进度落盘：
+    // 切后台/回前台时强制写进度。切书不中断统计，交给上层处理。
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_PAUSE -> {
+                    // A3：长按音量键切后台时可能收不到 onKeyUp，必须主动停止连翻，避免后台持续排版耗电
+                    ReaderKeyController.reset()
+                    vm.flushProgress()
+                }
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    DisposableEffect(Unit) {
+        ReaderKeyController.active = true
+        ReaderKeyController.reset()
+        onDispose {
+            ReaderKeyController.active = false
+            ReaderKeyController.enabled = false
+            ReaderKeyController.reset()
+            ReaderKeyController.onPrev = null
+            ReaderKeyController.onNext = null
+            ReaderKeyController.onFastPrev = null
+            ReaderKeyController.onFastNext = null
+        }
+    }
+
+    // 面板/菜单/搜索遮挡或开关关闭时禁用音量键；回调内部只读 VM 实时值，无需依赖页码
+    LaunchedEffect(volumeKeyTurn, menuVisible, panel, searchVisible) {
+        val canTurn = volumeKeyTurn && !menuVisible && panel == null && !searchVisible
+        ReaderKeyController.enabled = canTurn
+        if (!canTurn) ReaderKeyController.reset() // 面板弹出时立即停止长按连翻
+        ReaderKeyController.onPrev = { volumePrev() }
+        ReaderKeyController.onNext = { volumeNext() }
+        ReaderKeyController.onFastPrev = { volumeFast(-1) }
+        ReaderKeyController.onFastNext = { volumeFast(1) }
+    }
+
+    // 进入字体选择面板：重新扫描目录、快照当前字体、初始化预览
+    fun openFontSelect() {
+        fontList = FontRepository.scan(context)
+        fontItemBeforePanel = fontItem
+        fontPreview = fontItem
+        boldPreview = fontBold
+        panel = ReaderPanel.FONT_SELECT
+    }
+
+    Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
+        // 正文：五分区点击翻页 + 左右拖动跟手翻页；翻页时平移两页硬件加速图层。
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(Unit) {
+                    val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        var dxTotal = 0f
+                        var dragging = false
+                        var lastX = down.position.x
+                        var lastTime = down.uptimeMillis
+                        var velocityX = 0f
+                        var consumed = false
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            if (event.changes.all { !it.pressed }) break
+                            val change = event.changes.firstOrNull() ?: break
+                            val now = change.uptimeMillis
+                            val dt = (now - lastTime).coerceAtLeast(1L)
+                            velocityX = (change.position.x - lastX) * 1000f / dt
+                            dxTotal = change.position.x - down.position.x
+                            lastX = change.position.x
+                            lastTime = now
+                            if (!dragging && abs(dxTotal) > touchSlop) {
+                                // 判定为水平拖动：按方向发起翻页（左滑=下一页，右滑=上一页）
+                                val dir = if (dxTotal < 0f) 1 else -1
+                                dragging = beginTurn(dir, 2)
+                            }
+                            if (dragging) {
+                                // 位移→进度，跟手平移；左滑 dxTotal<0 对应 dir=1
+                                val wpx = viewWpx.coerceAtLeast(1)
+                                dragProgress = (abs(dxTotal) / wpx).coerceIn(0f, 1f)
+                                change.consume()
+                                consumed = true
+                            }
+                        }
+                        if (dragging) {
+                            finishDrag(velocityX)
+                        } else if (!consumed) {
+                            // 未发生拖动：按五分区处理点击
+                            val side = minOf(size.width, size.height) / 2f
+                            val cx = (size.width - side) / 2f
+                            // 菜单区中心落在屏高 44%（原为 40%）：菜单区=[cy, cy+side]，中心=cy+side/2
+                            val cy = size.height * 0.44f - side / 2f
+                            val x = down.position.x
+                            val y = down.position.y
+                            when {
+                                x < cx -> tapTurn(-1)
+                                y < cy && x < cx + side -> tapTurn(-1)
+                                x >= cx + side -> tapTurn(1)
+                                y >= cy + side && x > cx -> tapTurn(1)
+                                else -> menuVisible = true
+                            }
+                        }
+                    }
+                },
+        ) {
+            val w = maxWidth
+            // 用 Compose 实际内容区高度校正分页：菜单/面板是浮层，不占正文高度，
+            // 底部只留信息栏高度，避免纯阅读态出现一块菜单大小的空白。
+            val h = maxHeight
+            LaunchedEffect(h) { vm.setContentHeight(h.value) }
+
+            val tp = turnPages
+            if (turnDir != 0 && tp != null) {
+                // 翻页/拖动中：两页硬件加速图层纯横向平移，无暗化与阴影
+                val prog = if (turnPhase == 2) dragProgress else turnProgress.value
+                TurnCanvas(
+                    cur = tp.first,
+                    tgt = tp.second,
+                    dir = turnDir,
+                    progress = prog,
+                    widthPx = viewWpx,
+                    fgColor = fgColor,
+                    fontSize = fontSize,
+                    typeface = currentTypeface,
+                    lineSpacingExtra = lineSpacingExtra,
+                    leftMargin = leftMargin,
+                    bold = fontBold,
+                    bgColor = bgColor,
+                )
+            } else {
+                PageContent(
+                    page = page,
+                    error = error,
+                    fgColor = fgColor,
+                    fontSize = fontSize,
+                    typeface = currentTypeface,
+                    lineSpacingExtra = lineSpacingExtra,
+                    leftMargin = leftMargin,
+                    bold = fontBold,
+                    pageWidth = w,
+                )
+            }
+        }
+
+        // 底部信息栏：时钟/本次时长状态与定时器自带在其中，只重组这一行，不牵动正文 Canvas
+        BottomInfoBar(
+            percent = vm.currentPercent(),
+            color = fgColor,
+            onStatsClick = { statsVisible = true },
+            modifier = Modifier.align(Alignment.BottomCenter),
+        )
+
+        // 阅读统计浮层
+        if (statsVisible) {
+            StatsDialog(context = context, onDismiss = { statsVisible = false })
+        }
+
+        // 设置菜单
+        if (menuVisible) {
+            ReaderMenu(
+                onDismiss = { menuVisible = false },
+                onBack = onBack,
+                onSearch = { menuVisible = false; searchVisible = true },
+                onPanel = { p ->
+                    if (p == ReaderPanel.THEME) themeBeforePanel = theme
+                    if (p == ReaderPanel.FONT) fontSizeBeforePanel = fontSize
+                    if (p == ReaderPanel.MORE) {
+                        marginBeforePanel = leftMargin
+                        spacingBeforePanel = lineSpacingExtra
+                    }
+                    // 进入面板即隐藏菜单，关闭面板（确认/取消）后直接回到纯阅读窗口
+                    menuVisible = false
+                    if (p == ReaderPanel.FONT_SELECT) openFontSelect()
+                    else panel = p
+                },
+            )
+        }
+
+        // 子面板
+        panel?.let { p ->
+            when (p) {
+                ReaderPanel.DIRECTORY -> DirectoryPanel(
+                    chapters = chapters,
+                    current = chapterIndex,
+                    onSelect = { vm.jumpToChapter(it); panel = null },
+                    onDismiss = { panel = null },
+                )
+                ReaderPanel.JUMP -> JumpPanel(
+                    chapters = chapters,
+                    current = chapterIndex,
+                    percent = vm.currentPercent(),
+                    theme = theme,
+                    fontSize = fontSize,
+                    typeface = currentTypeface,
+                    margin = leftMargin,
+                    lineSpacing = lineSpacingExtra,
+                    bold = fontBold,
+                    onPreview = { vm.previewChapterPage(it) },
+                    onSelect = { vm.jumpToChapter(it); panel = null },
+                    onCancel = { panel = null },
+                    onSearch = { panel = null; searchVisible = true },
+                )
+                ReaderPanel.MORE -> MoreSettingsPanel(
+                    theme = theme,
+                    previewPage = previewPage,
+                    typeface = currentTypeface,
+                    fontSize = fontSize,
+                    margin = leftMargin,
+                    lineSpacing = lineSpacingExtra,
+                    bold = fontBold,
+                    currentFontName = fontItem.displayName,
+                    volumeKeyTurn = volumeKeyTurn,
+                    onVolumeKeyChange = {
+                        volumeKeyTurn = it
+                        ReaderPrefs.saveVolumeKey(context, it)
+                    }, // 即时落盘；面板打开时仍由遮挡保护禁用音量键翻页
+                    onMarginChange = { leftMargin = it },
+                    // 行距每 5 一档：不依赖 Slider 内部 steps 吸附，把回调值圆整到最近的 5 的倍数
+                    onLineSpacingChange = { lineSpacingExtra = (Math.round(it / 5f) * 5f).coerceIn(0f, 100f) },
+                    onSelectFont = { openFontSelect() },
+                    onCountdownSubmit = { value ->
+                        val minutes = value.toIntOrNull()
+                        if (minutes != null && minutes in 1..100) {
+                            val intent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+                                putExtra(AlarmClock.EXTRA_LENGTH, minutes * 60)
+                                putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                            }
+                            try {
+                                context.startActivity(intent)
+                            } catch (e: ActivityNotFoundException) {
+                                Toast.makeText(context, "未找到系统时钟应用", Toast.LENGTH_SHORT).show()
+                            }
+                        } else if (minutes != null && minutes > 100) {
+                            pendingNewPassword = value
+                            passwordVerifyTrigger++
+                        }
+                    },
+                    onConfirm = {
+                        vm.updateLayout(fontSize, lineSpacingExtra, leftMargin, fontItem)
+                        ReaderPrefs.saveLayout(context, fontSize, lineSpacingExtra, leftMargin)
+                        panel = null
+                    }, // 点正文预览区确认，保留边距/行距并重排
+                    onCancel = {
+                        leftMargin = marginBeforePanel
+                        lineSpacingExtra = spacingBeforePanel
+                        panel = null
+                    }, // 点返回恢复原边距/行距；音量键翻页开关不受影响
+                    onSearch = { panel = null; searchVisible = true },
+                )
+                ReaderPanel.THEME -> ThemePanel(
+                    themes = READING_THEMES,
+                    selected = theme,
+                    previewPage = previewPage,
+                    typeface = currentTypeface,
+                    fontSize = fontSize,
+                    margin = leftMargin,
+                    lineSpacing = lineSpacingExtra,
+                    bold = fontBold,
+                    onSelect = { picked -> theme = picked }, // 点色块只实时预览，不关闭面板
+                    onConfirm = { ReaderPrefs.saveTheme(context, theme); panel = null }, // 点正文预览区确认，保留当前主题
+                    onCancel = { theme = themeBeforePanel; panel = null }, // 点返回箭头取消，恢复原主题
+                    onSearch = { panel = null; searchVisible = true },
+                )
+                ReaderPanel.FONT -> FontPanel(
+                    theme = theme,
+                    previewPage = previewPage,
+                    typeface = currentTypeface,
+                    fontSize = fontSize,
+                    margin = leftMargin,
+                    lineSpacing = lineSpacingExtra,
+                    bold = fontBold,
+                    onPreview = { fontSize = it }, // 拖滑块只实时预览字号
+                    onConfirm = {
+                        vm.updateLayout(fontSize, lineSpacingExtra, leftMargin, fontItem)
+                        ReaderPrefs.saveLayout(context, fontSize, lineSpacingExtra, leftMargin)
+                        panel = null
+                    },  // 点正文预览区确认，保留字号并重排
+                    onCancel = { fontSize = fontSizeBeforePanel; panel = null }, // 点返回恢复原字号
+                    onSearch = { panel = null; searchVisible = true },
+                )
+                ReaderPanel.FONT_SELECT -> FontSelectPanel(
+                    fonts = fontList,
+                    selectedName = fontPreview.displayName,
+                    previewTypeface = previewTypeface,
+                    theme = theme,
+                    previewPage = previewPage,
+                    fontSize = fontSize,
+                    margin = leftMargin,
+                    lineSpacing = lineSpacingExtra,
+                    bold = boldPreview,
+                    onBoldChange = { boldPreview = it }, // 点加粗开关只预览，随面板确认/取消
+                    onPreview = { fontPreview = it }, // 点字体项只实时预览
+                    // 不同字体的实际字宽不同，确认后强制重排，避免孤字行/末字被挤出
+                    onConfirm = {
+                        fontItem = fontPreview
+                        fontBold = boldPreview
+                        vm.updateLayout(fontSize, lineSpacingExtra, leftMargin, fontItem, force = true, bold = fontBold)
+                        ReaderPrefs.saveFont(context, fontItem)
+                        ReaderPrefs.saveFontBold(context, fontBold)
+                        panel = null
+                    },
+                    onCancel = {
+                        fontItem = fontItemBeforePanel
+                        boldPreview = fontBold
+                        panel = null
+                    }, // 点返回恢复原字体与加粗态
+                    onSearch = { panel = null; searchVisible = true },
+                )
+            }
+        }
+
+        // 搜索面板（覆盖全屏，深灰白字配色与目录页一致）
+        if (searchVisible) {
+            SearchPanel(
+                hits = searchHits,
+                onSearch = { keyword -> scope.launch { vm.search(keyword) } },
+                onHitClick = { hit -> vm.jumpToHit(hit); searchVisible = false },
+                onDismiss = { searchVisible = false },
+            )
+        }
+
+        // 改密验证：与书架切换同一套生物识别/数字口令流程；验证通过仅落盘新口令，留在阅读页
+        ShelfAuthGate(
+            trigger = passwordVerifyTrigger,
+            subtitle = "验证以修改密码",
+            wrongPasswordText = "没有正确口令",
+            onVerified = {
+                pendingNewPassword?.let { ReaderPrefs.saveShelfPassword(context, it) }
+                pendingNewPassword = null
+            },
+        )
+    }
+}
+
+/**
+ * 单页正文：用自绘 Canvas 按排版引擎算好的逐字坐标绘制。
+ * 供普通显示与翻页动画复用；预览面板通过 [PageBody] 复用同一套绘制。
+ */
+@Composable
+private fun PageContent(
+    page: RenderedPage?,
+    error: String?,
+    fgColor: Color,
+    fontSize: Float,
+    typeface: Typeface,
+    lineSpacingExtra: Float,
+    leftMargin: Float,
+    bold: Boolean,
+    pageWidth: Dp,
+) {
+    if (error != null) {
+        Text("加载失败：$error", color = Color.Red, fontSize = 16.sp, modifier = Modifier.padding(24.dp))
+    } else if (page == null) {
+        Text("正在加载…", color = fgColor, fontSize = 16.sp, modifier = Modifier.padding(24.dp))
+    } else {
+        PageBody(
+            lines = page.lines,
+            fgColor = fgColor,
+            fontSize = fontSize,
+            typeface = typeface,
+            lineSpacingExtra = lineSpacingExtra,
+            leftMargin = leftMargin,
+            bold = bold,
+        )
+    }
+}
+
+/** 一页绘制所需的样式（Paint/基线/边距），普通显示与离屏 Bitmap 共用同一套。 */
+private data class PageDrawStyle(
+    val paint: Paint,
+    val baselineInLine: Float,
+    val translateX: Float,
+    val translateY: Float,
+)
+
+/** 依据当前主题/字号/行距/边距构建绘制样式。 */
+private fun buildPageStyle(
+    fgColor: Color,
+    fontSize: Float,
+    typeface: Typeface,
+    lineSpacingExtra: Float,
+    leftMargin: Float,
+    bold: Boolean,
+    density: androidx.compose.ui.unit.Density,
+): PageDrawStyle {
+    val textSizePx = fontSize * density.density * density.fontScale
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        this.typeface = typeface
+        color = android.graphics.Color.argb(
+            (fgColor.alpha * 255).toInt(),
+            (fgColor.red * 255).toInt(),
+            (fgColor.green * 255).toInt(),
+            (fgColor.blue * 255).toInt(),
+        )
+        this.textSize = textSizePx
+        style = Paint.Style.FILL
+        isAntiAlias = true
+        isFakeBoldText = bold
+    }
+    val lineHeightPx = Typesetter.lineHeightSp(fontSize, lineSpacingExtra) * density.density * density.fontScale
+    val fm = paint.fontMetrics
+    val baselineInLine = (lineHeightPx - (fm.descent - fm.ascent)) / 2f - fm.ascent
+    return PageDrawStyle(
+        paint = paint,
+        baselineInLine = baselineInLine,
+        translateX = leftMargin * density.density,
+        translateY = 56f * density.density,
+    )
+}
+
+/**
+ * 翻页层：与 AnyView「横向平移」一致，两页直接走硬件加速 Canvas 并用 graphicsLayer 平移，
+ * 与静止页共用同一套字体绘制路径（避免离屏软件 Canvas 对部分自定义字体回退默认字体）。
+ * 两页内容用 remember 固定 content lambda，动画每帧只更新 translationX，不逐帧重绘文字。
+ * dir=1（下一页）：当前页左移、目标页从右进入；dir=-1（上一页）反向。
+ */
+@Composable
+private fun TurnCanvas(
+    cur: RenderedPage,
+    tgt: RenderedPage,
+    dir: Int,
+    progress: Float,
+    widthPx: Int,
+    fgColor: Color,
+    fontSize: Float,
+    typeface: Typeface,
+    lineSpacingExtra: Float,
+    leftMargin: Float,
+    bold: Boolean,
+    bgColor: Color,
+) {
+    val p = progress.coerceIn(0f, 1f)
+    val w = widthPx.toFloat()
+    val curX: Float
+    val tgtX: Float
+    if (dir > 0) {
+        // 当前页向左移出，目标页从右进入
+        curX = -w * p
+        tgtX = w * (1f - p)
+    } else {
+        // 当前页向右移出，目标页从左进入
+        curX = w * p
+        tgtX = -w * (1f - p)
+    }
+    val curContent: @Composable BoxScope.() -> Unit = remember(
+        cur, fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, bold,
+    ) {
+        {
+            PageBody(
+                lines = cur.lines,
+                fgColor = fgColor,
+                fontSize = fontSize,
+                typeface = typeface,
+                lineSpacingExtra = lineSpacingExtra,
+                leftMargin = leftMargin,
+                bold = bold,
+            )
+        }
+    }
+    val tgtContent: @Composable BoxScope.() -> Unit = remember(
+        tgt, fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, bold,
+    ) {
+        {
+            PageBody(
+                lines = tgt.lines,
+                fgColor = fgColor,
+                fontSize = fontSize,
+                typeface = typeface,
+                lineSpacingExtra = lineSpacingExtra,
+                leftMargin = leftMargin,
+                bold = bold,
+            )
+        }
+    }
+    Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { translationX = tgtX }
+                .background(bgColor),
+            content = tgtContent,
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer { translationX = curX }
+                .background(bgColor),
+            content = curContent,
+        )
+    }
+}
+
+/**
+ * 自绘正文：逐字 drawText。行首 x 与两端对齐字距由排版引擎给出，绘制时按实测字宽还原每个字的位置；
+ * 把原点平移到正文区左上角（leftMargin, 56dp），与 Anyview 的 Canvas.translate 一致。
+ */
+@Composable
+internal fun PageBody(
+    lines: List<PageLine>,
+    fgColor: Color,
+    fontSize: Float,
+    typeface: Typeface,
+    lineSpacingExtra: Float,
+    leftMargin: Float,
+    bold: Boolean = false,
+) {
+    val density = LocalDensity.current
+    val textSizePx = fontSize * density.density * density.fontScale
+    val style = remember(textSizePx, typeface, fgColor, lineSpacingExtra, leftMargin, bold) {
+        buildPageStyle(fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, bold, density)
+    }
+    // 只在页面/字体/字号/加粗变化时测量一次；翻页动画的每一帧复用这些字宽
+    val lineMetrics = remember(lines, textSizePx, typeface, bold) {
+        Typesetter.computeLineDrawMetrics(lines, style.paint)
+    }
+    val paint = style.paint
+    val baselineInLine = style.baselineInLine
+    val translateX = style.translateX
+    val translateY = style.translateY
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        drawIntoCanvas { canvas ->
+            val native = canvas.nativeCanvas
+            for (i in lines.indices) {
+                val line = lines[i]
+                val m = lineMetrics[i]
+                // line.y / indentX / gap 均为排版引擎算好的 px，绘制时直接使用，不再乘 density
+                val baseline = translateY + line.y + baselineInLine
+                var x = translateX + line.x
+                // 段末行无两端对齐字距：整行一次 drawText，减少逐字调用（并让字体 kerning 生效）
+                if (line.isParagraphEnd && line.gap == 0f) {
+                    native.drawText(line.text, x, baseline, paint)
+                } else {
+                    for (k in m.chars.indices) {
+                        native.drawText(m.chars[k], x, baseline, paint)
+                        x += m.widths[k] + line.gap
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 底部信息栏：仿 Anyview —— 左 本次阅读时长（点按看详情）+ 进度百分比（两位小数）+ 当前时间。
+ * 无背景、小字号、贴底，文字随主题色但降低对比度。
+ */
+@Composable
+private fun BottomInfoBar(
+    percent: Float,
+    color: Color,
+    onStatsClick: () -> Unit,
+    modifier: Modifier,
+) {
+    // 只在真正前台（RESUMED）时运行 60 秒定时器；切后台/锁屏自动取消，零唤醒
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var resumed by remember { mutableStateOf(true) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> resumed = true
+                Lifecycle.Event.ON_PAUSE -> resumed = false
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    fun currentClock(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
+    var clockTime by remember { mutableStateOf(currentClock()) }
+    var minuteTick by remember { mutableStateOf(0L) }
+    LaunchedEffect(resumed) {
+        if (!resumed) return@LaunchedEffect
+        // 回前台立即刷新一次，再对齐整分钟边界等待
+        clockTime = currentClock()
+        minuteTick = System.currentTimeMillis()
+        while (true) {
+            val waitMs = (60_000L - System.currentTimeMillis() % 60_000L).coerceAtLeast(1_000L)
+            delay(waitMs)
+            clockTime = currentClock()
+            minuteTick = System.currentTimeMillis()
+        }
+    }
+
+    @Suppress("UNUSED_VARIABLE") val tick = minuteTick
+    val sessionMinutes = ReaderStats.format(ReaderStats.sessionSeconds())
+    val muted = color.copy(alpha = 0.65f)
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .background(Color.Transparent)
+            .padding(horizontal = 16.dp, vertical = 6.dp),
+        horizontalArrangement = androidx.compose.foundation.layout.Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            "本次 $sessionMinutes",
+            color = muted,
+            fontSize = 10.sp,
+            maxLines = 1,
+            modifier = Modifier.clickable { onStatsClick() },
+        )
+        Text(String.format(Locale.US, "%.2f%%", percent), color = muted, fontSize = 10.sp)
+        Text(clockTime, color = muted, fontSize = 10.sp)
+    }
+}
+
+/** 阅读统计浮层：本次 / 今日 / 累计。点空白处关闭。 */
+@Composable
+private fun StatsDialog(
+    context: android.content.Context,
+    onDismiss: () -> Unit,
+) {
+    val textColor = Color.White
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color(0x99000000))
+            .clickable { onDismiss() },
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            modifier = Modifier
+                .background(Color(0xFF333333), androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
+                .padding(horizontal = 28.dp, vertical = 20.dp)
+                .clickable(enabled = false) {},
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(12.dp),
+        ) {
+            Text("阅读统计", color = textColor, fontSize = 16.sp)
+            Text("本次：${ReaderStats.format(ReaderStats.sessionSeconds())}", color = textColor, fontSize = 14.sp)
+            Text("今日：${ReaderStats.format(ReaderStats.todaySeconds(context))}", color = textColor, fontSize = 14.sp)
+            Text("累计：${ReaderStats.format(ReaderStats.totalSeconds(context))}", color = textColor, fontSize = 14.sp)
+        }
+    }
+}
+
+enum class ReaderPanel { DIRECTORY, JUMP, MORE, THEME, FONT, FONT_SELECT }

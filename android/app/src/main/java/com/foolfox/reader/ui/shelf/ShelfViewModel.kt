@@ -1,0 +1,46 @@
+package com.foolfox.reader.ui.shelf
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.foolfox.reader.data.BookEntity
+import com.foolfox.reader.data.BookRepository
+import com.foolfox.reader.data.ProgressEntity
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+
+class ShelfViewModel(private val repo: BookRepository) : ViewModel() {
+
+    val books: StateFlow<List<BookEntity>> = repo.books
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val progress: StateFlow<List<ProgressEntity>> = repo.progress
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    init {
+        viewModelScope.launch { repo.scanBooks() }
+    }
+
+    /** 重新扫描 books1/ 与 books2/，返回新增本数（供 UI 反馈）。 */
+    suspend fun scanBooks(): Int = repo.scanBooks().added
+
+    fun delete(book: BookEntity) {
+        viewModelScope.launch { repo.delete(book) }
+    }
+
+    /** 重命名：同时改源文件名，返回是否成功。 */
+    suspend fun rename(book: BookEntity, title: String): Boolean = repo.rename(book, title)
+
+    /** 把书移动到另一书架，源 txt 同步移动。返回是否成功。 */
+    suspend fun move(book: BookEntity, targetShelf: String): Boolean = repo.move(book, targetShelf)
+
+    class Factory(private val context: Context) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return ShelfViewModel(BookRepository(context.applicationContext)) as T
+        }
+    }
+}

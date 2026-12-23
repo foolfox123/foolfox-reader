@@ -1,0 +1,736 @@
+package com.foolfox.reader.ui.reader
+
+import android.content.Context
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.foolfox.reader.data.AppDatabase
+import com.foolfox.reader.data.BookEntity
+import com.foolfox.reader.data.ProgressEntity
+import com.foolfox.reader.data.FontRepository
+import com.foolfox.reader.nativebridge.ReaderCore
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import org.json.JSONObject
+import java.io.File
+
+/** 章节信息。 */
+data class ChapterInfo(val index: Int, val title: String, val charOffset: Long)
+
+/** 搜索命中项。 */
+data class SearchHit(
+    val chapterIndex: Int,
+    val charOffset: Long,
+    val percent: Float,
+    val context: String,
+    val matchStart: Int,
+    val matchLen: Int,
+)
+
+/**
+ * 排版参数：字号/行距/边距统一用 sp/dp，交给 Kotlin 排版引擎换算为 px。
+ */
+data class LayoutParams(
+    val fontSize: Float,     // 正文字号 sp
+    val lineHeight: Float,   // 每行高度 sp = fontSize * (1 + 行距百分比/100)，仿 Anyview
+    val leftMargin: Float,   // 左右边距 dp（等宽）
+    val availWidth: Float,   // 正文可用宽度 dp = 屏宽 - 左右边距
+    val availHeight: Float,  // 正文可用高度 dp = 屏高 - 上下 padding
+    val bold: Boolean = false, // 合成加粗（Paint.isFakeBoldText）
+)
+
+class ReaderViewModel(
+    private val context: Context,
+    private val book: BookEntity,
+    initialFontSize: Float = 20f,
+    initialLineSpacing: Float = 0f,
+    initialMargin: Float = 24f,
+    initialFontItem: FontRepository.FontItem = FontRepository.FontItem("系统默认", null),
+    initialBold: Boolean = false,
+) : ViewModel() {
+
+    private val db = AppDatabase.get(context)
+    private val progressDao = db.progressDao()
+
+    private val _chapters = MutableStateFlow<List<ChapterInfo>>(emptyList())
+    val chapters: StateFlow<List<ChapterInfo>> = _chapters
+
+    private val _pages = MutableStateFlow<List<RenderedPage>>(emptyList())
+    val pages: StateFlow<List<RenderedPage>> = _pages
+
+    private val _chapterIndex = MutableStateFlow(0)
+    val chapterIndex: StateFlow<Int> = _chapterIndex
+
+    private val _pageIndex = MutableStateFlow(0)
+    val pageIndex: StateFlow<Int> = _pageIndex
+
+    private val _error = MutableStateFlow<String?>(null)
+    val error: StateFlow<String?> = _error
+
+    private val _searchHits = MutableStateFlow<List<SearchHit>>(emptyList())
+    val searchHits: StateFlow<List<SearchHit>> = _searchHits
+
+    private val bookPath = com.foolfox.reader.data.BookRepository(context).absolutePath(book)
+
+    // 屏幕尺寸（dp/px/density），供 Kotlin 排版引擎做 px 换算
+    private val metrics = context.resources.displayMetrics
+    private val screenWidthDp = metrics.widthPixels / metrics.density
+    private val screenHeightDp = metrics.heightPixels / metrics.density
+    // Compose 实际内容区高度（dp）。进入阅读页后由 BoxWithConstraints 校正；
+    // 菜单/面板是浮层，不参与正文分页，底部只保留信息栏高度。
+    private var contentHeightDp: Float = screenHeightDp
+    private val readingAvailHeightDp: Float
+        get() = (contentHeightDp - TOP_PADDING_DP - BOTTOM_INFO_DP).coerceAtLeast(1f)
+    private val fontScale = context.resources.configuration.fontScale
+
+    // 全书总字数（码点），用于计算准确进度百分比
+    private var totalChars = 1L
+
+    // 章节 LRU 缓存（当前章 ±2，上限 5 章）：只缓存原文与码点数组，避免翻章/预览反复读 JNI。
+    // 访问顺序 LRU 在 IO/Default 线程读写，trimMemory 可能从主线程触发，统一加锁保护。
+    private data class CachedChapter(val cps: IntArray, val charOffset: Long)
+    private val lruLock = Any()
+    private val chapterLru = object : LinkedHashMap<Int, CachedChapter>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, CachedChapter>?): Boolean = size > 5
+    }
+
+    private fun lruGet(index: Int): CachedChapter? = synchronized(lruLock) { chapterLru[index] }
+    private fun lruPut(index: Int, chapter: CachedChapter) = synchronized(lruLock) { chapterLru[index] = chapter }
+    private fun lruContains(index: Int): Boolean = synchronized(lruLock) { chapterLru.containsKey(index) }
+
+    // 单一章节加载任务：切章/跳转/搜索跳转时取消旧任务，防止旧章后完成覆盖新章。
+    private var chapterLoadJob: kotlinx.coroutines.Job? = null
+    private fun launchChapterLoad(block: suspend () -> Unit) {
+        chapterLoadJob?.cancel()
+        chapterLoadJob = viewModelScope.launch { block() }
+    }
+
+    // 解析结果缓存：每书独立 JSON 文件 + SP 小字段（签名/总字数），避免整本 XML 反复重写。
+    private data class ParseCache(val signature: String, val chaptersJson: String, val totalChars: Long)
+    private val parseCachePrefs = context.getSharedPreferences("book_parse_cache", Context.MODE_PRIVATE)
+    private val parseCacheFile = File(File(context.filesDir, "parse_cache"), "${book.id}.json")
+
+    // 进度写入节流：距上次写入 <60 秒跳过，退出/切后台/翻章强制写
+    private var lastProgressSaveAt = 0L
+    private var pendingProgress: ProgressEntity? = null
+
+    // 当前字体项，用进入阅读页时持久化的设置初始化，避免首次进入重复重排
+    private var currentFontItem = initialFontItem
+
+    // 当前排版参数（单位 sp/dp），由持久化设置初始化
+    private var layoutParams = LayoutParams(
+        fontSize = initialFontSize,
+        lineHeight = Typesetter.lineHeightSp(initialFontSize, initialLineSpacing),
+        leftMargin = initialMargin,
+        availWidth = screenWidthDp - initialMargin * 2f,
+        availHeight = readingAvailHeightDp,
+        bold = initialBold,
+    )
+
+    /** 用当前页起始偏移重新排版，尽量保持阅读位置；已有缓存时直接复用，不重复读 JNI。 */
+    private fun relayoutCurrent() {
+        val offset = _pages.value.getOrNull(_pageIndex.value)?.startCharOffset ?: 0L
+        launchChapterLoad {
+            val idx = _chapterIndex.value
+            val chapter = lruGet(idx)
+            if (chapter != null) {
+                applyTypeset(idx, chapter, offset)
+            } else {
+                loadChapter(idx, offset)
+            }
+        }
+    }
+
+    /**
+     * UI 字号/边距/行距/字体变化后调用，重新按当前章当前页排版。
+     * fontItem 传入当前字体；force = true 用于参数没变但字体字面变了的情况。
+     */
+    fun updateLayout(
+        fontSizeSp: Float,
+        lineSpacingExtraSp: Float,
+        leftMarginDp: Float,
+        fontItem: FontRepository.FontItem = currentFontItem,
+        force: Boolean = false,
+        bold: Boolean? = null,
+    ) {
+        val effectiveBold = bold ?: layoutParams.bold
+        val lp = LayoutParams(
+            fontSize = fontSizeSp,
+            lineHeight = Typesetter.lineHeightSp(fontSizeSp, lineSpacingExtraSp),
+            leftMargin = leftMarginDp,
+            availWidth = screenWidthDp - leftMarginDp * 2f,
+            availHeight = readingAvailHeightDp,
+            bold = effectiveBold,
+        )
+        val fontChanged = fontItem.displayName != currentFontItem.displayName
+        val boldChanged = effectiveBold != layoutParams.bold
+        if (lp == layoutParams && !force && !fontChanged && !boldChanged) return
+        layoutParams = lp
+        currentFontItem = fontItem
+        relayoutCurrent()
+    }
+
+    /**
+     * 由 Compose 实际内容区高度校正分页高度。菜单/面板是浮层，不占用正文高度；
+     * 只有顶部 40dp 与底部信息栏约 24dp 属于正文区外的固定间距。
+     */
+    fun setContentHeight(dp: Float) {
+        val newAvail = (dp - TOP_PADDING_DP - BOTTOM_INFO_DP).coerceAtLeast(1f)
+        if (kotlin.math.abs(newAvail - layoutParams.availHeight) < 0.5f) return
+        contentHeightDp = dp
+        layoutParams = layoutParams.copy(availHeight = newAvail)
+        val offset = _pages.value.getOrNull(_pageIndex.value)?.startCharOffset ?: 0L
+        launchChapterLoad {
+            val idx = _chapterIndex.value
+            val chapter = lruGet(idx)
+            if (chapter != null) {
+                applyTypeset(idx, chapter, offset)
+            } else {
+                loadChapter(idx, offset)
+            }
+        }
+    }
+
+    /** 用给定参数重排缓存的当前章，排到覆盖 anchor 的那一页即停（同步供面板拖动预览）。 */
+    fun previewLayout(
+        fontSizeSp: Float,
+        lineSpacingExtraSp: Float,
+        leftMarginDp: Float,
+        fontItem: FontRepository.FontItem,
+        anchor: Long,
+        bold: Boolean = false,
+    ): List<RenderedPage> {
+        val cached = lruGet(_chapterIndex.value) ?: return emptyList()
+        return doTypeset(
+            cps = cached.cps,
+            baseOffset = cached.charOffset,
+            fontSizeSp = fontSizeSp,
+            lineSpacingExtraSp = lineSpacingExtraSp,
+            leftMarginDp = leftMarginDp,
+            fontItem = fontItem,
+            availHeightDp = readingAvailHeightDp,
+            stopAfterOffset = anchor,
+            bold = bold,
+        )
+    }
+
+    /** 排版核心：把章节码点数组用 Kotlin 引擎排成页列表。 */
+    private fun doTypeset(
+        cps: IntArray,
+        baseOffset: Long,
+        fontSizeSp: Float,
+        lineSpacingExtraSp: Float,
+        leftMarginDp: Float,
+        fontItem: FontRepository.FontItem,
+        availHeightDp: Float,
+        stopAfterOffset: Long? = null,
+        bold: Boolean = false,
+    ): List<RenderedPage> {
+        if (cps.isEmpty()) return emptyList()
+        val cfg = TypesetConfig(
+            fontSizeSp = fontSizeSp,
+            lineHeightSp = Typesetter.lineHeightSp(fontSizeSp, lineSpacingExtraSp),
+            contentWidthPx = (screenWidthDp - leftMarginDp * 2f) * metrics.density,
+            contentHeightPx = availHeightDp * metrics.density,
+            typeface = FontRepository.resolveTypeface(fontItem),
+            density = metrics.density,
+            fontScale = fontScale,
+            bold = bold,
+        )
+        return Typesetter.paginate(cps, baseOffset, cfg, stopAfterOffset)
+    }
+
+    init {
+        ReaderCacheManager.register(this)
+        viewModelScope.launch {
+            loadBook()
+        }
+    }
+
+    /**
+     * 内存回收：只清掉「非当前章」的 LRU 条目，保留当前章正文与整章排版页。
+     * 当前章若被清掉，当前页将无内容可绘制；清掉的其他章下次翻到时重新读 JNI 即可。
+     */
+    fun trimMemory() {
+        val keep = _chapterIndex.value
+        synchronized(lruLock) {
+            val it = chapterLru.keys.iterator()
+            while (it.hasNext()) {
+                if (it.next() != keep) it.remove()
+            }
+        }
+        // 同时释放 C++ 层解析器缓存，避免低内存时双份全书 UTF-32 常驻
+        ReaderCore.nativeReleaseCache()
+    }
+
+    /** 文件签名：规则版本 + 大小 + 修改时间，规则变化时升版本使旧解析缓存自动失效。 */
+    private fun fileSignature(): String {
+        val f = java.io.File(bookPath)
+        return if (f.exists()) "v2:${f.length()}:${f.lastModified()}" else "missing"
+    }
+
+    @Throws(Exception::class)
+    private fun chaptersFromJson(json: String): List<ChapterInfo> {
+        val arr = JSONObject(json).optJSONArray("chapters") ?: return emptyList()
+        val list = mutableListOf<ChapterInfo>()
+        for (i in 0 until arr.length()) {
+            val o = arr.getJSONObject(i)
+            list.add(ChapterInfo(o.getInt("index"), o.getString("title"), o.optLong("charOffset")))
+        }
+        return list
+    }
+
+    private suspend fun loadBook() = withContext(Dispatchers.IO) {
+        try {
+            val sig = fileSignature()
+            val cacheKey = book.id.toString()
+            val savedSig = parseCachePrefs.getString("${cacheKey}_sig", null)
+            // 兼容迁移旧版塞在 SP 里的整本 JSON：优先读每书独立文件，旧字段读到后迁出并清理
+            val cached: ParseCache? = if (savedSig == sig && parseCacheFile.exists()) {
+                try {
+                    ParseCache(savedSig, parseCacheFile.readText(), parseCachePrefs.getLong("${cacheKey}_total", 0L))
+                } catch (e: Exception) {
+                    null
+                }
+            } else {
+                val legacy = parseCachePrefs.getString("${cacheKey}_json", null)
+                if (legacy != null && savedSig == sig) {
+                    ParseCache(savedSig, legacy, parseCachePrefs.getLong("${cacheKey}_total", 0L))
+                } else null
+            }
+
+            val list: List<ChapterInfo>
+            if (cached != null) {
+                // 命中缓存：直接从 JSON 还原章节列表，跳过 nativeParseBook
+                list = chaptersFromJson(cached.chaptersJson)
+                totalChars = cached.totalChars.coerceAtLeast(1)
+            } else {
+                val raw = ReaderCore.nativeParseBook(bookPath)
+                val json = JSONObject(raw)
+                if (json.has("error")) {
+                    _error.value = json.getString("error")
+                    return@withContext
+                }
+                list = chaptersFromJson(raw)
+                // 与 C++ 搜索百分比同口径的码点总数，免额外读取末章正文
+                totalChars = json.optLong("totalChars", 1L).coerceAtLeast(1)
+                // 写入每书独立缓存文件 + SP 小字段，并清理旧版大字段
+                try {
+                    parseCacheFile.parentFile?.mkdirs()
+                    parseCacheFile.writeText(raw)
+                    parseCachePrefs.edit()
+                        .remove("${cacheKey}_json")
+                        .putString("${cacheKey}_sig", sig)
+                        .putLong("${cacheKey}_total", totalChars)
+                        .apply()
+                } catch (e: Exception) {
+                    // 缓存写入失败不影响阅读
+                }
+            }
+            _chapters.value = list
+
+            // 恢复上次进度
+            val saved = progressDao.forBook(book.id)
+            val targetChapter = saved?.chapterIndex?.coerceIn(0, (list.size - 1).coerceAtLeast(0)) ?: 0
+            _chapterIndex.value = targetChapter
+            loadChapter(targetChapter, saved?.charOffset ?: 0L)
+        } catch (e: Exception) {
+            _error.value = e.message ?: "解析失败"
+        }
+    }
+
+    /** 从 LRU 缓存或 JNI 直传码点读取某章正文。调用方需处于 Dispatchers.IO。 */
+    private fun readChapter(index: Int): CachedChapter? {
+        lruGet(index)?.let { return it }
+        val chapters = _chapters.value
+        if (index !in chapters.indices) return null
+        // 中间章正文长度 = 下一章起始偏移 - 本章起始偏移，预分配精确容量，一次调用完成。
+        val hint = if (index + 1 < chapters.size) {
+            (chapters[index + 1].charOffset - chapters[index].charOffset)
+                .toInt().coerceIn(1, 8_000_000)
+        } else 65536
+        var buf = IntArray(hint)
+        var n = ReaderCore.nativeChapterCodePoints(bookPath, index, buf)
+        if (n < -1) {
+            // 缓冲区不足：-n 为实际码点数
+            buf = IntArray(-n)
+            n = ReaderCore.nativeChapterCodePoints(bookPath, index, buf)
+        }
+        if (n < 0 || n > buf.size) return null
+        val cps = if (n == buf.size) buf else buf.copyOf(n)
+        val chapter = CachedChapter(cps, chapters[index].charOffset)
+        lruPut(index, chapter)
+        return chapter
+    }
+
+    /** 后台预取下一章文本进 LRU（只缓存不排版），翻到章末时直接命中。 */
+    private fun preloadNext(index: Int) {
+        if (index + 1 !in _chapters.value.indices) return
+        if (lruContains(index + 1)) return
+        viewModelScope.launch(Dispatchers.IO) { readChapter(index + 1) }
+    }
+
+    /** 加载某章并排版。savedOffset 用于定位续读页。 */
+    suspend fun loadChapter(index: Int, savedOffset: Long = 0L) = withContext(Dispatchers.IO) {
+        try {
+            ensureActive()
+            val chapter = readChapter(index)
+            ensureActive()
+            if (chapter == null) {
+                _error.value = "章节读取失败"
+                return@withContext
+            }
+            applyTypeset(index, chapter, savedOffset)
+            // 加载成功后预取下一章
+            preloadNext(index)
+        } catch (e: CancellationException) {
+            throw e // 切章取消旧任务，不能当作错误提示
+        } catch (e: Exception) {
+            _error.value = e.message ?: "排版失败"
+        }
+    }
+
+    /** 用给定章节缓存与当前排版参数生成页列表并定位阅读位置。 */
+    private suspend fun applyTypeset(
+        index: Int,
+        chapter: CachedChapter,
+        savedOffset: Long,
+    ) = withContext(Dispatchers.Default) {
+        val lp = layoutParams
+        val rendered = doTypeset(
+            cps = chapter.cps,
+            baseOffset = chapter.charOffset,
+            fontSizeSp = lp.fontSize,
+            lineSpacingExtraSp = (lp.lineHeight / lp.fontSize - 1f) * 100f,
+            leftMarginDp = lp.leftMargin,
+            fontItem = currentFontItem,
+            availHeightDp = lp.availHeight,
+            bold = lp.bold,
+        )
+        _pages.value = rendered
+        _chapterIndex.value = index
+
+        // 定位到 savedOffset 所在页
+        var target = 0
+        if (savedOffset > 0) {
+            for (i in rendered.indices) {
+                if (rendered[i].startCharOffset <= savedOffset) target = i
+            }
+        }
+        _pageIndex.value = target.coerceIn(0, (rendered.size - 1).coerceAtLeast(0))
+        saveProgress()
+    }
+
+    fun nextPage() {
+        val p = _pageIndex.value
+        if (p < _pages.value.size - 1) {
+            _pageIndex.value = p + 1
+            saveProgress(markRead = true)
+        } else {
+            val c = _chapterIndex.value
+            if (c < _chapters.value.size - 1) {
+                flushProgress() // 切章前把上一章进度落盘
+                launchChapterLoad { loadChapter(c + 1); touchRead() }
+            }
+        }
+    }
+
+    fun prevPage() {
+        val p = _pageIndex.value
+        if (p > 0) {
+            _pageIndex.value = p - 1
+            saveProgress(markRead = true)
+        } else {
+            val c = _chapterIndex.value
+            if (c > 0) {
+                flushProgress() // 切章前把上一章进度落盘
+                launchChapterLoad { loadChapter(c - 1, Long.MAX_VALUE); touchRead() }
+            }
+        }
+    }
+
+    fun jumpToChapter(index: Int) {
+        if (index in _chapters.value.indices) {
+            flushProgress() // 跳转前落盘
+            launchChapterLoad { loadChapter(index); touchRead() }
+        }
+    }
+
+    /**
+     * 跨章翻页动画的目标页预取：只读相邻章正文并排版，暂存结果而不立即切换当前显示状态。
+     * 返回目标页供 ReaderScreen 离屏渲染；动画结束后调用 [commitTurnTarget] 一次性提交。
+     */
+    suspend fun prepareTurnTarget(dir: Int): RenderedPage? = withContext(Dispatchers.Default) {
+        val fromChapter = _chapterIndex.value
+        val fromPage = _pageIndex.value
+        val pages = _pages.value
+        val atEdge = if (dir > 0) fromPage == pages.lastIndex else fromPage == 0
+        val targetChapter = fromChapter + dir
+        if (!atEdge || targetChapter !in _chapters.value.indices) {
+            return@withContext null
+        }
+        val chapter = withContext(Dispatchers.IO) { readChapter(targetChapter) } ?: return@withContext null
+        val lp = layoutParams
+        // 向后跨章只需动画目标首页：排到覆盖 0 偏移的第一页即停，降低 350ms 预取超时内的 CPU 尖峰；
+        // 提交后由 relayoutFullChapter 在后台补齐本章全部页。向前跨章取末页，仍需整章排版。
+        val rendered = doTypeset(
+            cps = chapter.cps,
+            baseOffset = chapter.charOffset,
+            fontSizeSp = lp.fontSize,
+            lineSpacingExtraSp = (lp.lineHeight / lp.fontSize - 1f) * 100f,
+            leftMarginDp = lp.leftMargin,
+            fontItem = currentFontItem,
+            availHeightDp = lp.availHeight,
+            stopAfterOffset = if (dir > 0) 0L else null,
+            bold = lp.bold,
+        )
+        if (rendered.isEmpty()) return@withContext null
+        val targetPageIndex = if (dir > 0) 0 else rendered.lastIndex
+        pendingTurnTarget = PendingTurn(
+            fromChapter = fromChapter,
+            fromPage = fromPage,
+            dir = dir,
+            chapterIndex = targetChapter,
+            pages = rendered,
+            pageIndex = targetPageIndex,
+            needsFullTypeset = dir > 0,
+        )
+        rendered[targetPageIndex]
+    }
+
+    /** 提交跨章预取结果；若期间阅读位置已变化则返回 false，由调用方走常规切页。 */
+    fun commitTurnTarget(dir: Int): Boolean {
+        val pending = pendingTurnTarget ?: return false
+        pendingTurnTarget = null
+        if (pending.dir != dir ||
+            pending.fromChapter != _chapterIndex.value ||
+            pending.fromPage != _pageIndex.value
+        ) {
+            return false
+        }
+        chapterLoadJob?.cancel()
+        flushProgress()
+        _pages.value = pending.pages
+        _chapterIndex.value = pending.chapterIndex
+        _pageIndex.value = pending.pageIndex
+        saveProgress(markRead = true)
+        preloadNext(pending.chapterIndex)
+        if (pending.needsFullTypeset) {
+            val index = pending.chapterIndex
+            launchChapterLoad { relayoutFullChapter(index) }
+        }
+        viewModelScope.launch(Dispatchers.IO) { touchRead() }
+        return true
+    }
+
+    /** 补齐跨章向后预取省略的后续页，并以当前页偏移保持阅读位置不变。 */
+    private suspend fun relayoutFullChapter(index: Int) = withContext(Dispatchers.Default) {
+        val chapter = lruGet(index) ?: return@withContext
+        val lp = layoutParams
+        val rendered = doTypeset(
+            cps = chapter.cps,
+            baseOffset = chapter.charOffset,
+            fontSizeSp = lp.fontSize,
+            lineSpacingExtraSp = (lp.lineHeight / lp.fontSize - 1f) * 100f,
+            leftMarginDp = lp.leftMargin,
+            fontItem = currentFontItem,
+            availHeightDp = lp.availHeight,
+            bold = lp.bold,
+        )
+        if (rendered.isEmpty() || _chapterIndex.value != index) return@withContext
+        val anchor = _pages.value.getOrNull(_pageIndex.value)?.startCharOffset ?: 0L
+        _pages.value = rendered
+        var target = 0
+        for (i in rendered.indices) {
+            if (rendered[i].startCharOffset <= anchor) target = i
+        }
+        _pageIndex.value = target.coerceIn(0, rendered.lastIndex)
+    }
+
+    private data class PendingTurn(
+        val fromChapter: Int,
+        val fromPage: Int,
+        val dir: Int,
+        val chapterIndex: Int,
+        val pages: List<RenderedPage>,
+        val pageIndex: Int,
+        val needsFullTypeset: Boolean = false,
+    )
+    private var pendingTurnTarget: PendingTurn? = null
+
+    /**
+     * 跳转面板预览：用指定章节正文和当前排版参数（字号/行距/边距/字体）排出首页，
+     * 与正文同一套自绘引擎，字体/两端对齐完全一致。松手后才调用一次。
+     */
+    suspend fun previewChapterPage(index: Int): RenderedPage? {
+        if (index !in _chapters.value.indices) return null
+        val cps = withContext(Dispatchers.IO) {
+            try {
+                readChapter(index)?.cps
+            } catch (e: Exception) {
+                null
+            }
+        } ?: return null
+        val baseOffset = _chapters.value[index].charOffset
+        val lp = layoutParams
+        return withContext(Dispatchers.Default) {
+            doTypeset(
+                cps = cps,
+                baseOffset = baseOffset,
+                fontSizeSp = lp.fontSize,
+                lineSpacingExtraSp = (lp.lineHeight / lp.fontSize - 1f) * 100f,
+                leftMarginDp = lp.leftMargin,
+                fontItem = currentFontItem,
+                availHeightDp = lp.availHeight,
+                stopAfterOffset = 0L, // 预览只需首页，排完第一页即停
+                bold = lp.bold,
+            ).firstOrNull()
+        }
+    }
+
+    fun currentPercent(): Float {
+        val page = _pages.value.getOrNull(_pageIndex.value) ?: return 0f
+        // 全局字符位置 = 当前页末字的全局偏移（charOffset 已是全书绝对偏移）
+        val absoluteOffset = page.endCharOffset.coerceAtLeast(0)
+        return (absoluteOffset.toFloat() / totalChars.toFloat() * 100f).coerceIn(0f, 100f)
+    }
+
+    /** 全书搜索关键词，结果写入 searchHits。 */
+    suspend fun search(keyword: String) = withContext(Dispatchers.IO) {
+        if (keyword.isBlank()) {
+            _searchHits.value = emptyList()
+            return@withContext
+        }
+        try {
+            val raw = ReaderCore.nativeSearchBook(bookPath, keyword)
+            val json = JSONObject(raw)
+            if (json.has("error")) {
+                _error.value = json.getString("error")
+                _searchHits.value = emptyList()
+                return@withContext
+            }
+            val arr = json.optJSONArray("matches")
+            val hits = mutableListOf<SearchHit>()
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val o = arr.getJSONObject(i)
+                    hits.add(
+                        SearchHit(
+                            chapterIndex = o.getInt("chapterIndex"),
+                            charOffset = o.optLong("charOffset"),
+                            percent = o.optDouble("percent").toFloat(),
+                            context = o.optString("context"),
+                            matchStart = o.optInt("matchStart"),
+                            matchLen = o.optInt("matchLen"),
+                        )
+                    )
+                }
+            }
+            _searchHits.value = hits
+        } catch (e: Exception) {
+            _error.value = e.message ?: "搜索失败"
+            _searchHits.value = emptyList()
+        }
+    }
+
+    /** 从搜索结果跳转：加载对应章节并定位到命中偏移所在页。 */
+    fun jumpToHit(hit: SearchHit) {
+        flushProgress()
+        launchChapterLoad { loadChapter(hit.chapterIndex, hit.charOffset); touchRead() }
+    }
+
+    /** 仅标记已读时间：真翻页/章节跳转/搜索跳转才调用；打开书、改设置排版不算。 */
+    private suspend fun touchRead() = withContext(Dispatchers.IO) { db.bookDao().touch(book.id) }
+
+    /**
+     * 保存续读进度。markRead=true 同时更新 lastReadAt（算作已读）。
+     * 节流：距上次实际写入 <60 秒时只更新待写值，不落盘；退出/切后台/翻章调用 flushProgress 强制写。
+     */
+    private fun saveProgress(markRead: Boolean = false, force: Boolean = false) {
+        val page = _pages.value.getOrNull(_pageIndex.value) ?: return
+        val entity = ProgressEntity(
+            bookId = book.id,
+            chapterIndex = _chapterIndex.value,
+            charOffset = page.startCharOffset,
+            percent = currentPercent(),
+        )
+        pendingProgress = entity
+        if (markRead) pendingTouch = true
+        val now = System.currentTimeMillis()
+        if (!force && now - lastProgressSaveAt < PROGRESS_SAVE_INTERVAL_MS) return
+        flushProgress()
+    }
+
+    /** 把待写进度强制落盘（退出/切后台/翻章/到达间隔时调用）。 */
+    fun flushProgress() {
+        val entity = pendingProgress ?: return
+        val touch = pendingTouch
+        lastProgressSaveAt = System.currentTimeMillis()
+        pendingProgress = null
+        pendingTouch = false
+        viewModelScope.launch(Dispatchers.IO) {
+            progressDao.save(entity)
+            if (touch) db.bookDao().touch(book.id)
+        }
+    }
+
+    private var pendingTouch: Boolean = false
+
+    override fun onCleared() {
+        ReaderCacheManager.unregister(this)
+        chapterLoadJob?.cancel()
+        // ViewModel 清除时 viewModelScope 已取消，用 NonCancellable 独立协程保证最后进度落盘。
+        val entity = pendingProgress
+        val touch = pendingTouch
+        if (entity != null) {
+            CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+                try {
+                    progressDao.save(entity)
+                    if (touch) db.bookDao().touch(book.id)
+                } catch (e: Exception) {
+                    // 进程退出时的兜底写盘，失败不影响 UI
+                }
+            }
+        }
+        super.onCleared()
+    }
+
+    companion object {
+        /** 正文顶部间距，与 PageBody 的 translateY 一致。 */
+        private const val TOP_PADDING_DP = 56f
+        /** 底部信息栏高度（文字 10sp + 上下各 6dp 左右），仅保留这一条，不为菜单留空。 */
+        private const val BOTTOM_INFO_DP = 24f
+        /** 进度写入节流间隔：60 秒。 */
+        private const val PROGRESS_SAVE_INTERVAL_MS = 60_000L
+    }
+
+    class Factory(
+        private val context: Context,
+        private val book: BookEntity,
+        private val fontSize: Float,
+        private val lineSpacing: Float,
+        private val margin: Float,
+        private val fontItem: FontRepository.FontItem,
+        private val bold: Boolean = false,
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return ReaderViewModel(
+                context.applicationContext,
+                book,
+                fontSize,
+                lineSpacing,
+                margin,
+                fontItem,
+                bold,
+            ) as T
+        }
+    }
+}

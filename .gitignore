@@ -1,0 +1,79 @@
+# 构建产物
+build/
+*.obj
+*.exe
+*.dll
+*.lib
+*.exp
+*.pdb
+*.ilk
+
+# 中间文件
+*.tmp
+.clipboard-images/
+
+# 测试输出（解码结果，可随时重新生成）
+core/samples/decoded_*.txt
+
+# 注意：core/samples 下的测试样例（txt/epub）需保留，用于验证
+
+# Android 构建产物与本地工具
+android/.gradle/
+android/.gradle-local/
+android/local.properties
+android/app/build/
+android/app/.cxx/
+android/build/
+android/.idea/
+android/*.zip
+android/gradle-8.13-bin.zip
+
+# AEHD 驱动包（需用时从 GitHub 重新下载，仅驱动二进制）
+tools/aehd-driver/*.zip
+tools/aehd-driver/*.sys
+tools/aehd-driver/*.cat
+tools/aehd-driver/*.Inf
+
+# 测试用长篇文本（用户提供，仅本地验证用，不入库）
+/*.txt
+tools/adbkeyboard/
+
+# 鸿蒙工程骨架（阶段3，用户要求暂停，完成后再入库）
+harmony/
+
+# Anyview 仿制分析：原始 APK、重打包工作副本与参考截图（临时分析产物，不入库）
+/base.apk
+/anyview.apk
+.workbuddy/anyview_repack/
+.workbuddy/anyview_ref/
+.workbuddy/*.png
+
+# WorkBuddy 任务说明缓存（系统生成，不入库）
+*.miora
+
+# Anyview APK 解压临时副本（本地保留，不入库）
+/base - 副本/
+
+# 签名密钥与配置（严禁入库）
+*.jks
+*.keystore
+android/keystore.properties
+
+# 历史 APK 构建产物（发布时请上传到 GitHub Releases，不入库）
+/*.apk
+
+# 根目录预览截图、交互原型与临时文件
+/*.png
+/*.html
+/query
+
+# WorkBuddy 内部工作数据（含任务日志、录屏、逆向分析产物，不入库）
+.workbuddy/
+
+# 仅本地保留的 UI 初始规格与 AnyView 逆向分析参考文档（不入库）
+/docs/UI_SPEC.md
+/docs/ANYVIEW_*.md
+
+# 仅本地保留的任务说明书与第三方字体文件（不入库）
+/本地阅读APP开发任务说明书_方案A.md
+/Fonts/
