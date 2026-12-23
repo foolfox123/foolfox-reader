@@ -168,6 +168,7 @@ cmake --build build --config Release
 
 ## 文档索引
 
+- [详细使用说明](docs/USER_GUIDE.md) — 每一项功能的操作方法与常见问题
 - [技术架构与鸿蒙端移植指南](docs/HARMONY_PORT_GUIDE.md) — 模块分层、NAPI 对接、UI 规格基线、性能与避坑清单
 - [统一 C 接口说明](docs/API.md)
 - [构建说明](docs/BUILD.md)
