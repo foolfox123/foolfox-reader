@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="primary">#1976D2</color>
+    <color name="primary_dark">#1565C0</color>
+    <color name="reading_bg">#D4ECE8</color>
+    <color name="reading_fg">#000000</color>
+    <color name="menu_bg">#333333</color>
+    <color name="toc_highlight">#FFF3CD</color>
+</resources>
