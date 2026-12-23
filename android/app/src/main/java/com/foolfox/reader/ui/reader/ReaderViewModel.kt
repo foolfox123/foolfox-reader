@@ -136,6 +136,8 @@ class ReaderViewModel(
 
     /** 用当前页起始偏移重新排版，尽量保持阅读位置；已有缓存时直接复用，不重复读 JNI。 */
     private fun relayoutCurrent() {
+        // 启动期 loadBook 尚未就绪，此时触发 loadChapter 会因章节列表为空而误报错误
+        if (_chapters.value.isEmpty()) return
         val offset = _pages.value.getOrNull(_pageIndex.value)?.startCharOffset ?: 0L
         launchChapterLoad {
             val idx = _chapterIndex.value
@@ -186,6 +188,8 @@ class ReaderViewModel(
         if (kotlin.math.abs(newAvail - layoutParams.availHeight) < 0.5f) return
         contentHeightDp = dp
         layoutParams = layoutParams.copy(availHeight = newAvail)
+        // 启动期只更新排版高度，由 loadBook 完成后按最终高度排版，避免与章节列表初始化竞态
+        if (_chapters.value.isEmpty()) return
         val offset = _pages.value.getOrNull(_pageIndex.value)?.startCharOffset ?: 0L
         launchChapterLoad {
             val idx = _chapterIndex.value
@@ -415,6 +419,7 @@ class ReaderViewModel(
             bold = lp.bold,
         )
         _pages.value = rendered
+        _error.value = null // 正文已成功排好，清掉启动期或切章过程中残留的错误提示
         _chapterIndex.value = index
 
         // 定位到 savedOffset 所在页

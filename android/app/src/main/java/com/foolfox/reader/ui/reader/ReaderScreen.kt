@@ -695,7 +695,7 @@ private fun PageContent(
     bold: Boolean,
     pageWidth: Dp,
 ) {
-    if (error != null) {
+    if (error != null && page == null) {
         Text("加载失败：$error", color = Color.Red, fontSize = 16.sp, modifier = Modifier.padding(24.dp))
     } else if (page == null) {
         Text("正在加载…", color = fgColor, fontSize = 16.sp, modifier = Modifier.padding(24.dp))
