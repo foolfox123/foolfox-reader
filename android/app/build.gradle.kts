@@ -21,8 +21,8 @@ android {
         applicationId = "com.foolfox.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 46
-        versionName = "1.0.45"
+        versionCode = 49
+        versionName = "1.0.48"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -110,7 +110,7 @@ dependencies {
     implementation("androidx.room:room-ktx:2.6.1")
     ksp("androidx.room:room-compiler:2.6.1")
 
-    // 生物识别（应用加密）
+    // 生物识别（书架加密）
     implementation("androidx.biometric:biometric:1.1.0")
     implementation("androidx.fragment:fragment-ktx:1.8.9")
 

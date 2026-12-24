@@ -2,6 +2,8 @@ package com.foolfox.reader.ui.shelf
 
 import android.app.Activity
 import android.widget.Toast
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -95,16 +97,33 @@ fun ShelfScreen(
     var showCloseDialog by remember { mutableStateOf(false) }
     var verifyTrigger by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
-    val onScan: () -> Unit = {
+    // 各厂商/卓易通文件选择器对 MIME 过滤支持不一，统一放行选择、在导入时严格按扩展名白名单校验。
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            val added = vm.scanBooks()
-            Toast.makeText(
-                context,
-                if (added > 0) "已添加 $added 本书" else "未发现新书",
-                Toast.LENGTH_SHORT,
-            ).show()
+            val result = vm.importFiles(uris)
+            vm.scanBooks()
+            val msg = buildString {
+                if (result.imported > 0) {
+                    append("已导入 ${result.imported} 个文件")
+                    if (result.renamed > 0) append("（${result.renamed} 个自动改名）")
+                }
+                if (result.rejected > 0) {
+                    if (isNotEmpty()) append("，")
+                    append("${result.rejected} 个格式不支持")
+                }
+                if (result.failed > 0) {
+                    if (isNotEmpty()) append("，")
+                    append("${result.failed} 个导入失败")
+                }
+                if (isEmpty()) append("仅支持 TXT / EPUB / TTF / OTF / TTC")
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
+    val onImport: () -> Unit = { importLauncher.launch(arrayOf("*/*")) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -114,7 +133,7 @@ fun ShelfScreen(
     ) {
         ShelfTopBar(
             shelf = currentShelf,
-            onAdd = onScan,
+            onAdd = onImport,
             onTitleClick = {
                 if (currentShelf == BookRepository.SHELF_BOOKS1) {
                     verifyTrigger++
@@ -127,44 +146,52 @@ fun ShelfScreen(
         if (books.isEmpty()) {
             EmptyShelfHint(shelf = currentShelf)
         } else {
-            LazyVerticalGrid(
-                columns = GridCells.Fixed(3),
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = androidx.compose.foundation.layout.PaddingValues(8.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                items(books, key = { it.id }) { book ->
-                    val target = if (currentShelf == BookRepository.SHELF_BOOKS1) {
-                        BookRepository.SHELF_BOOKS2
-                    } else {
-                        BookRepository.SHELF_BOOKS1
-                    }
-                    // 深棕不透明格子盖住浅木底，格间 8dp 露出底色即浅木隔板
-                    ShelfCellBox {
-                        BookCard(
-                            book = book,
-                            percent = progressMap[book.id]?.percent ?: 0f,
-                            onClick = { onOpenBook(book) },
-                            onRename = { renameBook = book },
-                            onDelete = { deleteBook = book },
-                            onMove = {
-                                scope.launch {
-                                    val ok = vm.move(book, target)
-                                    Toast.makeText(
-                                        context,
-                                        if (ok) "已移动到 $target（源文件同步移动）" else "移动失败",
-                                        Toast.LENGTH_SHORT,
-                                    ).show()
-                                }
-                            },
-                        )
-                    }
+            // 手机保持 3 列；仅宽屏设备（≥600dp / ≥800dp）增加列数，避免格子被拉得过大
+            BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+                val columns = when {
+                    maxWidth >= 800.dp -> 5
+                    maxWidth >= 600.dp -> 4
+                    else -> 3
                 }
-                // 只补齐最后一行空位（3 列）：纯装饰深棕格子，不可点击，高度与有书格子严格一致
-                val emptyCells = (3 - books.size % 3) % 3
-                items(emptyCells, key = { "empty_$it" }) {
-                    ShelfCellBox { }
+                LazyVerticalGrid(
+                    columns = GridCells.Fixed(columns),
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = androidx.compose.foundation.layout.PaddingValues(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    items(books, key = { it.id }) { book ->
+                        val target = if (currentShelf == BookRepository.SHELF_BOOKS1) {
+                            BookRepository.SHELF_BOOKS2
+                        } else {
+                            BookRepository.SHELF_BOOKS1
+                        }
+                        // 深棕不透明格子盖住浅木底，格间 8dp 露出底色即浅木隔板
+                        ShelfCellBox {
+                            BookCard(
+                                book = book,
+                                percent = progressMap[book.id]?.percent ?: 0f,
+                                onClick = { onOpenBook(book) },
+                                onRename = { renameBook = book },
+                                onDelete = { deleteBook = book },
+                                onMove = {
+                                    scope.launch {
+                                        val ok = vm.move(book, target)
+                                        Toast.makeText(
+                                            context,
+                                            if (ok) "已移动到 $target（源文件同步移动）" else "移动失败",
+                                            Toast.LENGTH_SHORT,
+                                        ).show()
+                                    }
+                                },
+                            )
+                        }
+                    }
+                    // 只补齐最后一行空位：纯装饰深棕格子，不可点击，高度与有书格子严格一致
+                    val emptyCells = (columns - books.size % columns) % columns
+                    items(emptyCells, key = { "empty_$it" }) {
+                        ShelfCellBox { }
+                    }
                 }
             }
         }
@@ -386,7 +413,11 @@ private fun DotProgress(percent: Float) {
 private fun EmptyShelfHint(shelf: String) {
     Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
         Text(
-            "请把 TXT / EPUB 文件放入\nAndroid/data/com.foolfox.reader/files/$shelf\n然后点右上角 + 扫描添加",
+            if (shelf == BookRepository.SHELF_BOOKS1) {
+                "点右上角 + 导入书籍或字体\n支持 TXT / EPUB / TTF / OTF / TTC\n也可放入 Android/data/com.foolfox.reader/files/books1"
+            } else {
+                "点右上角 + 导入书籍（进公开书架）\n或放入 Android/data/com.foolfox.reader/files/books2"
+            },
             textAlign = TextAlign.Center,
             color = Color(0xFF6B4423),
             fontSize = 14.sp,

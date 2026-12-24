@@ -182,6 +182,7 @@ fun JumpPanel(
     margin: Float,
     lineSpacing: Float,
     bold: Boolean = false,
+    extraLeftDp: Float = 0f,
     onPreview: suspend (Int) -> RenderedPage?,
     onSelect: (Int) -> Unit,
     onCancel: () -> Unit,
@@ -225,6 +226,7 @@ fun JumpPanel(
                     typeface = typeface,
                     lineSpacingExtra = lineSpacing,
                     leftMargin = margin,
+                    extraLeftDp = extraLeftDp,
                     bold = bold,
                 )
             } else {
@@ -317,6 +319,7 @@ fun MoreSettingsPanel(
     margin: Float,
     lineSpacing: Float,
     bold: Boolean = false,
+    extraLeftDp: Float = 0f,
     currentFontName: String,
     volumeKeyTurn: Boolean,
     onVolumeKeyChange: (Boolean) -> Unit,
@@ -357,6 +360,7 @@ fun MoreSettingsPanel(
                     typeface = typeface,
                     lineSpacingExtra = lineSpacing,
                     leftMargin = margin,
+                    extraLeftDp = extraLeftDp,
                     bold = bold,
                 )
             }
@@ -412,6 +416,7 @@ fun ThemePanel(
     margin: Float,
     lineSpacing: Float,
     bold: Boolean = false,
+    extraLeftDp: Float = 0f,
     onSelect: (ReadingTheme) -> Unit,
     onConfirm: () -> Unit,
     onCancel: () -> Unit,
@@ -438,6 +443,7 @@ fun ThemePanel(
                     typeface = typeface,
                     lineSpacingExtra = lineSpacing,
                     leftMargin = margin,
+                    extraLeftDp = extraLeftDp,
                     bold = bold,
                 )
             }
@@ -554,6 +560,7 @@ fun FontSelectPanel(
     margin: Float,
     lineSpacing: Float,
     bold: Boolean = false,
+    extraLeftDp: Float = 0f,
     onBoldChange: (Boolean) -> Unit,
     onPreview: (FontRepository.FontItem) -> Unit,
     onConfirm: () -> Unit,
@@ -581,6 +588,7 @@ fun FontSelectPanel(
                     typeface = previewTypeface,
                     lineSpacingExtra = lineSpacing,
                     leftMargin = margin,
+                    extraLeftDp = extraLeftDp,
                     bold = bold,
                 )
             }
@@ -638,6 +646,7 @@ fun FontPanel(
     margin: Float,
     lineSpacing: Float,
     bold: Boolean = false,
+    extraLeftDp: Float = 0f,
     onPreview: (Float) -> Unit,
     onConfirm: () -> Unit,
     onCancel: () -> Unit,
@@ -667,6 +676,7 @@ fun FontPanel(
                     typeface = typeface,
                     lineSpacingExtra = lineSpacing,
                     leftMargin = margin,
+                    extraLeftDp = extraLeftDp,
                     bold = bold,
                 )
             }

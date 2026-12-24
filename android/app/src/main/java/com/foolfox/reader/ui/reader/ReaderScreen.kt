@@ -471,6 +471,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     typeface = currentTypeface,
                     lineSpacingExtra = lineSpacingExtra,
                     leftMargin = leftMargin,
+                    extraLeftDp = vm.contentLeftOffsetDp,
                     bold = fontBold,
                     bgColor = bgColor,
                 )
@@ -483,6 +484,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     typeface = currentTypeface,
                     lineSpacingExtra = lineSpacingExtra,
                     leftMargin = leftMargin,
+                    extraLeftDp = vm.contentLeftOffsetDp,
                     bold = fontBold,
                     pageWidth = w,
                 )
@@ -542,6 +544,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     margin = leftMargin,
                     lineSpacing = lineSpacingExtra,
                     bold = fontBold,
+                    extraLeftDp = vm.contentLeftOffsetDp,
                     onPreview = { vm.previewChapterPage(it) },
                     onSelect = { vm.jumpToChapter(it); panel = null },
                     onCancel = { panel = null },
@@ -555,6 +558,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     margin = leftMargin,
                     lineSpacing = lineSpacingExtra,
                     bold = fontBold,
+                    extraLeftDp = vm.contentLeftOffsetDp,
                     currentFontName = fontItem.displayName,
                     volumeKeyTurn = volumeKeyTurn,
                     onVolumeKeyChange = {
@@ -603,6 +607,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     margin = leftMargin,
                     lineSpacing = lineSpacingExtra,
                     bold = fontBold,
+                    extraLeftDp = vm.contentLeftOffsetDp,
                     onSelect = { picked -> theme = picked }, // 点色块只实时预览，不关闭面板
                     onConfirm = { ReaderPrefs.saveTheme(context, theme); panel = null }, // 点正文预览区确认，保留当前主题
                     onCancel = { theme = themeBeforePanel; panel = null }, // 点返回箭头取消，恢复原主题
@@ -616,6 +621,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     margin = leftMargin,
                     lineSpacing = lineSpacingExtra,
                     bold = fontBold,
+                    extraLeftDp = vm.contentLeftOffsetDp,
                     onPreview = { fontSize = it }, // 拖滑块只实时预览字号
                     onConfirm = {
                         vm.updateLayout(fontSize, lineSpacingExtra, leftMargin, fontItem)
@@ -635,6 +641,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     margin = leftMargin,
                     lineSpacing = lineSpacingExtra,
                     bold = boldPreview,
+                    extraLeftDp = vm.contentLeftOffsetDp,
                     onBoldChange = { boldPreview = it }, // 点加粗开关只预览，随面板确认/取消
                     onPreview = { fontPreview = it }, // 点字体项只实时预览
                     // 不同字体的实际字宽不同，确认后强制重排，避免孤字行/末字被挤出
@@ -692,6 +699,7 @@ private fun PageContent(
     typeface: Typeface,
     lineSpacingExtra: Float,
     leftMargin: Float,
+    extraLeftDp: Float,
     bold: Boolean,
     pageWidth: Dp,
 ) {
@@ -707,6 +715,7 @@ private fun PageContent(
             typeface = typeface,
             lineSpacingExtra = lineSpacingExtra,
             leftMargin = leftMargin,
+            extraLeftDp = extraLeftDp,
             bold = bold,
         )
     }
@@ -727,6 +736,7 @@ private fun buildPageStyle(
     typeface: Typeface,
     lineSpacingExtra: Float,
     leftMargin: Float,
+    extraLeftDp: Float,
     bold: Boolean,
     density: androidx.compose.ui.unit.Density,
 ): PageDrawStyle {
@@ -750,7 +760,7 @@ private fun buildPageStyle(
     return PageDrawStyle(
         paint = paint,
         baselineInLine = baselineInLine,
-        translateX = leftMargin * density.density,
+        translateX = (leftMargin + extraLeftDp) * density.density,
         translateY = 56f * density.density,
     )
 }
@@ -773,6 +783,7 @@ private fun TurnCanvas(
     typeface: Typeface,
     lineSpacingExtra: Float,
     leftMargin: Float,
+    extraLeftDp: Float,
     bold: Boolean,
     bgColor: Color,
 ) {
@@ -790,7 +801,7 @@ private fun TurnCanvas(
         tgtX = -w * (1f - p)
     }
     val curContent: @Composable BoxScope.() -> Unit = remember(
-        cur, fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, bold,
+        cur, fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, extraLeftDp, bold,
     ) {
         {
             PageBody(
@@ -800,12 +811,13 @@ private fun TurnCanvas(
                 typeface = typeface,
                 lineSpacingExtra = lineSpacingExtra,
                 leftMargin = leftMargin,
+                extraLeftDp = extraLeftDp,
                 bold = bold,
             )
         }
     }
     val tgtContent: @Composable BoxScope.() -> Unit = remember(
-        tgt, fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, bold,
+        tgt, fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, extraLeftDp, bold,
     ) {
         {
             PageBody(
@@ -815,6 +827,7 @@ private fun TurnCanvas(
                 typeface = typeface,
                 lineSpacingExtra = lineSpacingExtra,
                 leftMargin = leftMargin,
+                extraLeftDp = extraLeftDp,
                 bold = bold,
             )
         }
@@ -849,12 +862,13 @@ internal fun PageBody(
     typeface: Typeface,
     lineSpacingExtra: Float,
     leftMargin: Float,
+    extraLeftDp: Float = 0f,
     bold: Boolean = false,
 ) {
     val density = LocalDensity.current
     val textSizePx = fontSize * density.density * density.fontScale
-    val style = remember(textSizePx, typeface, fgColor, lineSpacingExtra, leftMargin, bold) {
-        buildPageStyle(fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, bold, density)
+    val style = remember(textSizePx, typeface, fgColor, lineSpacingExtra, leftMargin, extraLeftDp, bold) {
+        buildPageStyle(fgColor, fontSize, typeface, lineSpacingExtra, leftMargin, extraLeftDp, bold, density)
     }
     // 只在页面/字体/字号/加粗变化时测量一次；翻页动画的每一帧复用这些字宽
     val lineMetrics = remember(lines, textSizePx, typeface, bold) {
