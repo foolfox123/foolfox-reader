@@ -1,6 +1,6 @@
 # 狐狸阅读器 — 技术架构与 HarmonyOS 端移植指南
 
-> 基线版本：`Android 1.0.45`（versionCode 46，正式版，2026-12-23）
+> 基线版本：`Android 1.0.48`（versionCode 49，正式版，2026-12-24）
 > 用途：为后续 HarmonyOS 端（ArkTS + ArkUI + NAPI）提供可直接照做的架构、接口、参数与避坑清单。
 > 原则：**复用 `core/` 的 C++17 源码，只重写平台绑定层与 UI 层**，保证两端解析、编码、章节、进度口径一致。
 
@@ -126,15 +126,15 @@ Android JNI **不能用 `GetStringUTFChars` / `NewStringUTF`**：JNI 的 Modifie
 | `ui/AppNavigation.kt` | 书架/阅读页切换、统计双状态、一次性进度迁移 | 路由栈 + 全局阅读状态 |
 | `data/AppDatabase.kt`, `BookDao.kt`, `Entities.kt` | Room v3（`books` / `progress`） | 关系型数据库或 KV + JSON，字段保持一致 |
 | `data/BookRepository.kt` | 扫描 books1/books2、迁移、增删改移、解析缓存 |  equivalent 文件扫描 + 元数据缓存 |
-| `data/FontRepository.kt` | `books1/Fonts` 目录签名缓存 + Typeface 缓存 | 目录签名缓存 + 自定义字体注册 |
+| `data/FontRepository.kt` | `books1/fonts` 目录签名缓存 + Typeface 缓存 | 目录签名缓存 + 自定义字体注册 |
 | `nativebridge/ReaderCore.kt` | JNI 门面（5 个接口） | `ReaderCore.ets` + NAPI `.so` |
-| `ui/shelf/ShelfScreen.kt`, `ShelfViewModel.kt` | 3 列书架、封面、进度、长按重命名/删除/移动 | ArkUI Grid 复用同一套配色和尺寸 |
+| `ui/shelf/ShelfScreen.kt`, `ShelfViewModel.kt`, `data/BookRepository.kt` | 自适应列数书架、封面、进度、长按重命名/删除/移动、「＋」SAF 文件导入 | ArkUI Grid 复用同一套配色和尺寸；文件导入用鸿蒙系统文件选择器 |
 | `ui/shelf/ShelfAuthGate.kt` | 生物识别→降级口令的公共验证组件 | 鸿蒙生物识别 + 同一套降级逻辑 |
 | `ui/shelf/TitleCleaner.kt` | 书名清洗 | 直接移植算法（纯字符串） |
 | `ui/reader/ReaderScreen.kt` | 手势、翻页状态机、面板调度 | 核心移植对象，见第六节 |
 | `ui/reader/ReaderViewModel.kt` | 章节 LRU、缓存、预取、搜索、进度 | 状态层等价实现 |
 | `ui/reader/Typesetter.kt` | 逐字实测分页、字宽缓存 | **算法可直接翻译为 ArkTS**，依赖 Canvas 测字 API |
-| `ui/reader/ReaderPanels.kt` | 目录/跳转/搜索/字体/主题/更多面板 | ArkUI 组件，复用配色和布局参数 |
+| `ui/reader/ReaderPanels.kt` | 目录/跳转/搜索/字体大小/主题/更多面板 | ArkUI 组件，复用配色和布局参数 |
 | `ui/reader/ReaderPrefs.kt` | SharedPreferences 阅读设置 | 首选项（键名建议沿用以便迁移） |
 | `ui/reader/ReaderStats.kt` | 阅读时长统计 | 单调时钟 + 会话归属逻辑等价实现 |
 | `ui/reader/ReaderCacheManager.kt` | 解析缓存文件管理 | 等价实现，签名 `v2:<size>:<mtime>` |
@@ -234,12 +234,17 @@ harmony/entry/src/main/cpp/
 
 | 区域 | 色值 |
 |---|---|
-| 目录页 / 跳转 / 更多设置 / 主题 / 字体 / 搜索面板 | 底 `#333333`，主文字白，副文字 `#BBBBBB` / `#999999`，轨道 `#666666` / `#555555` |
+| 目录页 / 跳转 / 更多设置 / 主题 / 字体大小 / 搜索面板 | 底 `#333333`，主文字白，副文字 `#BBBBBB` / `#999999`，轨道 `#666666` / `#555555` |
 | 目录当前章高亮 | `#565656` |
 | 搜索输入框 | `#444444` 底、白字、白色光标、无边框（focused/unfocused/disabled/error indicator 全透明） |
 | 搜索百分比 / 关键词高亮 | 浅蓝 `#64B5F6` / 亮红 `#FF7043` |
 | 书架 | 顶栏木色 `#7D5532`、底栏 `#88684E`、浅木纯色底 `#C49C6E`、深棕格子 `#6B4423`、8 dp 格缝露出浅木隔板 |
-| 书架封面 | 缩至 80% 居中、圆角 3 dp、叠加书名 13 sp / 行高 15 sp；书本上边距 16 dp、下边距 4 dp、进度行 16 dp；最后一行以不可点击深棕空格补齐 3 列 |
+| 书架封面 | 缩至 80% 居中、圆角 3 dp、叠加书名 13 sp / 行高 15 sp；书本上边距 16 dp、下边距 4 dp、进度行 16 dp；列数自适应（手机 3 列，≥600 dp 4 列，≥800 dp 5 列），最后一行以不可点击深棕空格补齐 |
+
+### 6.4 文件导入与宽屏行宽
+
+- 书架「＋」不再扫描目录，改为系统文件选择器（Android SAF `ACTION_OPEN_DOCUMENT` 多选）；白名单 `.txt`/`.epub` → `books1`，`.ttf`/`.otf`/`.ttc` → `books1/fonts`；同名自动改名 `书名(1).ext`；一次性只读授权，不申请任何存储权限；应用启动自动扫描两个书架目录。
+- 正文排版宽度 `min(屏宽 - 左右边距×2, 360dp)`，水平居中（`extraLeftDp` 计入 `LayoutParams` 与绘制 `translateX`）；默认 20sp 下约 18 字/行，360dp 手机不触发，阔直板（如 Pura X View 440dp）行宽回到舒适区间。
 | 12 套主题 | 见 `ReadingTheme.kt`，默认 `READING_THEMES[2]` |
 
 ### 6.4 可拖动滚动条

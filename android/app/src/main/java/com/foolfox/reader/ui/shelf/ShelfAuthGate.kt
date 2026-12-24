@@ -92,7 +92,7 @@ fun ShelfAuthGate(
         val prompt = BiometricPrompt(activity, executor, callback)
         promptRef = prompt
         val info = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("应用加密")
+            .setTitle("书架加密")
             .setSubtitle(subtitle)
             .setNegativeButtonText("取消")
             .build()
@@ -106,7 +106,7 @@ fun ShelfAuthGate(
     if (showPasswordDialog) {
         AlertDialog(
             onDismissRequest = { showPasswordDialog = false },
-            title = { Text("应用加密") },
+            title = { Text("书架加密") },
             text = {
                 Column {
                     Text("生物识别失败，请输入数字密码", fontSize = 14.sp, color = Color.Gray)

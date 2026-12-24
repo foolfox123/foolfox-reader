@@ -1,6 +1,7 @@
 package com.foolfox.reader.ui.shelf
 
 import android.content.Context
+import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
@@ -26,6 +27,9 @@ class ShelfViewModel(private val repo: BookRepository) : ViewModel() {
 
     /** 重新扫描 books1/ 与 books2/，返回新增本数（供 UI 反馈）。 */
     suspend fun scanBooks(): Int = repo.scanBooks().added
+
+    /** 从系统文件选择器导入书籍或字体，返回导入结果。 */
+    suspend fun importFiles(uris: List<Uri>): BookRepository.ImportResult = repo.importUris(uris)
 
     fun delete(book: BookEntity) {
         viewModelScope.launch { repo.delete(book) }

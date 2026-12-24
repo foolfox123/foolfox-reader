@@ -1,6 +1,8 @@
 package com.foolfox.reader.data
 
 import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import android.util.Log
 import com.foolfox.reader.nativebridge.ReaderCore
 import kotlinx.coroutines.Dispatchers
@@ -8,6 +10,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.util.Locale
 
 /**
  * 书籍仓库：扫描应用外部私有目录下的 books1/ 与 books2/ 两个书架（均含子文件夹），
@@ -66,6 +69,82 @@ class BookRepository(private val context: Context) {
         }
         ScanResult(added, removed, total)
     }
+
+    /**
+     * 从系统文件选择器导入文件：txt/epub → books1，ttf/otf/ttc → books1/fonts。
+     * 只读 content:// URI，不申请任何存储权限；同名自动改名递增保存，非白名单扩展名拒绝。
+     */
+    suspend fun importUris(uris: List<Uri>): ImportResult = withContext(Dispatchers.IO) {
+        val root = context.getExternalFilesDir(null)
+            ?: return@withContext ImportResult(failed = uris.size)
+        val booksDir = File(root, SHELF_BOOKS1).apply { mkdirs() }
+        val fontsDir = File(root, FontRepository.FONT_DIR).apply { mkdirs() }
+        var imported = 0
+        var renamed = 0
+        var rejected = 0
+        var failed = 0
+        for (uri in uris) {
+            val rawName = displayName(uri)?.trim()?.replace(Regex("[\\/:*?\"<>|]"), "_")
+            if (rawName.isNullOrBlank() || !rawName.contains('.')) {
+                rejected++
+                continue
+            }
+            val ext = rawName.substringAfterLast('.').lowercase(Locale.ROOT)
+            val dir = when (ext) {
+                "txt", "epub" -> booksDir
+                "ttf", "otf", "ttc" -> fontsDir
+                else -> {
+                    rejected++
+                    continue
+                }
+            }
+            val dst = uniqueDestination(dir, rawName)
+            if (dst.name != rawName) renamed++
+            try {
+                val input = context.contentResolver.openInputStream(uri)
+                    ?: throw java.io.IOException("openInputStream returned null")
+                input.use { inp ->
+                    dst.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
+                }
+                imported++
+            } catch (e: Exception) {
+                Log.w(TAG, "importUris failed: $rawName", e)
+                dst.delete()
+                failed++
+            }
+        }
+        ImportResult(imported, renamed, rejected, failed)
+    }
+
+    private fun displayName(uri: Uri): String? {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
+            ?.use { cursor ->
+                val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && cursor.moveToFirst()) return cursor.getString(idx)
+            }
+        return uri.lastPathSegment?.substringAfterLast('/')
+    }
+
+    private fun uniqueDestination(dir: File, name: String): File {
+        var candidate = File(dir, name)
+        if (!candidate.exists()) return candidate
+        val dot = name.lastIndexOf('.')
+        val base = if (dot > 0) name.substring(0, dot) else name
+        val ext = if (dot > 0) name.substring(dot) else ""
+        var i = 1
+        while (candidate.exists()) {
+            candidate = File(dir, "$base($i)$ext")
+            i++
+        }
+        return candidate
+    }
+
+    data class ImportResult(
+        val imported: Int = 0,
+        val renamed: Int = 0,
+        val rejected: Int = 0,
+        val failed: Int = 0,
+    )
 
     /**
      * 一次性迁移：章节解析修复后，第一章会重新出现在索引 0，旧进度的 chapterIndex 整体偏移。

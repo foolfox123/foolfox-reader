@@ -41,9 +41,10 @@ data class LayoutParams(
     val fontSize: Float,     // 正文字号 sp
     val lineHeight: Float,   // 每行高度 sp = fontSize * (1 + 行距百分比/100)，仿 Anyview
     val leftMargin: Float,   // 左右边距 dp（等宽）
-    val availWidth: Float,   // 正文可用宽度 dp = 屏宽 - 左右边距
+    val availWidth: Float,   // 正文可用宽度 dp = min(屏宽 - 左右边距, 最大行宽)
     val availHeight: Float,  // 正文可用高度 dp = 屏高 - 上下 padding
     val bold: Boolean = false, // 合成加粗（Paint.isFakeBoldText）
+    val extraLeftDp: Float = 0f, // 宽屏正文居中产生的额外左留白 dp
 )
 
 class ReaderViewModel(
@@ -124,14 +125,26 @@ class ReaderViewModel(
     // 当前字体项，用进入阅读页时持久化的设置初始化，避免首次进入重复重排
     private var currentFontItem = initialFontItem
 
+    /** 宽屏限宽并居中：返回 (正文可用宽 dp, 额外左留白 dp)；普通手机未超上限时偏移为 0。 */
+    private fun contentWidthAndOffset(marginDp: Float): Pair<Float, Float> {
+        val rawAvail = (screenWidthDp - marginDp * 2f).coerceAtLeast(1f)
+        val avail = minOf(rawAvail, MAX_CONTENT_WIDTH_DP)
+        return avail to (rawAvail - avail) / 2f
+    }
+
+    /** 正文绘制时的额外左留白 dp，供阅读页与设置面板预览保持一致。 */
+    val contentLeftOffsetDp: Float get() = layoutParams.extraLeftDp
+
     // 当前排版参数（单位 sp/dp），由持久化设置初始化
+    private val initialContent = contentWidthAndOffset(initialMargin)
     private var layoutParams = LayoutParams(
         fontSize = initialFontSize,
         lineHeight = Typesetter.lineHeightSp(initialFontSize, initialLineSpacing),
         leftMargin = initialMargin,
-        availWidth = screenWidthDp - initialMargin * 2f,
+        availWidth = initialContent.first,
         availHeight = readingAvailHeightDp,
         bold = initialBold,
+        extraLeftDp = initialContent.second,
     )
 
     /** 用当前页起始偏移重新排版，尽量保持阅读位置；已有缓存时直接复用，不重复读 JNI。 */
@@ -163,13 +176,15 @@ class ReaderViewModel(
         bold: Boolean? = null,
     ) {
         val effectiveBold = bold ?: layoutParams.bold
+        val (availWidth, extraLeft) = contentWidthAndOffset(leftMarginDp)
         val lp = LayoutParams(
             fontSize = fontSizeSp,
             lineHeight = Typesetter.lineHeightSp(fontSizeSp, lineSpacingExtraSp),
             leftMargin = leftMarginDp,
-            availWidth = screenWidthDp - leftMarginDp * 2f,
+            availWidth = availWidth,
             availHeight = readingAvailHeightDp,
             bold = effectiveBold,
+            extraLeftDp = extraLeft,
         )
         val fontChanged = fontItem.displayName != currentFontItem.displayName
         val boldChanged = effectiveBold != layoutParams.bold
@@ -241,7 +256,7 @@ class ReaderViewModel(
         val cfg = TypesetConfig(
             fontSizeSp = fontSizeSp,
             lineHeightSp = Typesetter.lineHeightSp(fontSizeSp, lineSpacingExtraSp),
-            contentWidthPx = (screenWidthDp - leftMarginDp * 2f) * metrics.density,
+            contentWidthPx = minOf(screenWidthDp - leftMarginDp * 2f, MAX_CONTENT_WIDTH_DP) * metrics.density,
             contentHeightPx = availHeightDp * metrics.density,
             typeface = FontRepository.resolveTypeface(fontItem),
             density = metrics.density,
@@ -714,6 +729,8 @@ class ReaderViewModel(
         private const val BOTTOM_INFO_DP = 24f
         /** 进度写入节流间隔：60 秒。 */
         private const val PROGRESS_SAVE_INTERVAL_MS = 60_000L
+        /** 正文最大行宽 dp：默认 20sp 下约 18 字/行，宽屏（如 Pura X View 440dp）正文居中不拉长。 */
+        private const val MAX_CONTENT_WIDTH_DP = 360f
     }
 
     class Factory(

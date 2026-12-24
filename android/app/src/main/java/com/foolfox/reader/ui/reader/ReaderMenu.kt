@@ -55,7 +55,7 @@ fun ReaderMenu(
                 listOf(
                     MenuItem("目录") { onPanel(ReaderPanel.DIRECTORY) },
                     MenuItem("跳转") { onPanel(ReaderPanel.JUMP) },
-                    MenuItem("字体") { onPanel(ReaderPanel.FONT) },
+                    MenuItem("字体大小") { onPanel(ReaderPanel.FONT) },
                     MenuItem("主题") { onPanel(ReaderPanel.THEME) },
                     MenuItem("更多") { onPanel(ReaderPanel.MORE) },
                 )
