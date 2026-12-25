@@ -292,7 +292,11 @@ class ReaderViewModel(
     /** 文件签名：规则版本 + 大小 + 修改时间，规则变化时升版本使旧解析缓存自动失效。 */
     private fun fileSignature(): String {
         val f = java.io.File(bookPath)
-        return if (f.exists()) "v2:${f.length()}:${f.lastModified()}" else "missing"
+        if (!f.exists()) return "missing"
+        // TXT 解析规则未变，保持 v2 签名让老书继续命中缓存、免重解析；
+        // EPUB 升 v3 触发真标题与封面页重解析。
+        val prefix = if (bookPath.endsWith(".epub", ignoreCase = true)) "v3" else "v2"
+        return "$prefix:${f.length()}:${f.lastModified()}"
     }
 
     @Throws(Exception::class)
@@ -304,6 +308,22 @@ class ReaderViewModel(
             list.add(ChapterInfo(o.getInt("index"), o.getString("title"), o.optLong("charOffset")))
         }
         return list
+    }
+
+    /** 一次性迁移：EPUB v2→v3 跳过封面页后，旧进度的章节索引整体减 1，落在新章开头。 */
+    private suspend fun migrateEpubCoverProgressIfNeeded(savedSig: String?, list: List<ChapterInfo>) {
+        if (!bookPath.endsWith(".epub", ignoreCase = true)) return
+        if (savedSig != null && savedSig.startsWith("v3")) return
+        val key = "epub_cover_v3_migrated_${book.id}"
+        if (parseCachePrefs.getBoolean(key, false)) return
+        val old = progressDao.forBook(book.id)
+        if (old != null) {
+            val newIndex = (old.chapterIndex - 1).coerceIn(0, (list.size - 1).coerceAtLeast(0))
+            val newOffset = list.getOrNull(newIndex)?.charOffset ?: 0L
+            val newPercent = newOffset.toFloat() / totalChars.coerceAtLeast(1) * 100f
+            progressDao.save(old.copy(chapterIndex = newIndex, charOffset = newOffset, percent = newPercent))
+        }
+        parseCachePrefs.edit().putBoolean(key, true).apply()
     }
 
     private suspend fun loadBook() = withContext(Dispatchers.IO) {
@@ -354,6 +374,11 @@ class ReaderViewModel(
                 }
             }
             _chapters.value = list
+
+            // 老 EPUB 解析缓存（v2）升级到 v3 时，目录跳过了封面页，进度索引需一次性前移
+            if (cached == null) {
+                migrateEpubCoverProgressIfNeeded(savedSig, list)
+            }
 
             // 恢复上次进度
             val saved = progressDao.forBook(book.id)

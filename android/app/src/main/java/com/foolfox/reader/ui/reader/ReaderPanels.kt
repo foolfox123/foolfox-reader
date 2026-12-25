@@ -71,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -955,6 +956,7 @@ private fun DraggableScrollbarBox(
 @Composable
 fun SearchPanel(
     hits: List<SearchHit>,
+    chapters: List<ChapterInfo>,
     onSearch: (String) -> Unit,
     onHitClick: (SearchHit) -> Unit,
     onDismiss: () -> Unit,
@@ -1007,7 +1009,9 @@ fun SearchPanel(
         DraggableScrollbarBox(listState = listState, thumbColor = Color.White) {
             LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
                 itemsIndexed(hits) { _, hit ->
-                    SearchHitRow(hit = hit, onClick = { onHitClick(hit) })
+                    val chapterTitle = chapters.getOrNull(hit.chapterIndex)?.title
+                        ?: "第 ${hit.chapterIndex + 1} 节"
+                    SearchHitRow(hit = hit, chapterTitle = chapterTitle, onClick = { onHitClick(hit) })
                 }
             }
         }
@@ -1015,7 +1019,7 @@ fun SearchPanel(
 }
 
 @Composable
-private fun SearchHitRow(hit: SearchHit, onClick: () -> Unit) {
+private fun SearchHitRow(hit: SearchHit, chapterTitle: String, onClick: () -> Unit) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1023,9 +1027,11 @@ private fun SearchHitRow(hit: SearchHit, onClick: () -> Unit) {
             .padding(horizontal = 16.dp, vertical = 10.dp),
     ) {
         Text(
-            text = "(${String.format("%.2f", hit.percent)}%)",
+            text = "$chapterTitle · (${String.format("%.2f", hit.percent)}%)",
             color = Color(0xFF64B5F6),
             fontSize = 12.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         Text(
             text = buildAnnotatedString {
