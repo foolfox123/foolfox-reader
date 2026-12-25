@@ -667,6 +667,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
         if (searchVisible) {
             SearchPanel(
                 hits = searchHits,
+                chapters = chapters,
                 onSearch = { keyword -> scope.launch { vm.search(keyword) } },
                 onHitClick = { hit -> vm.jumpToHit(hit); searchVisible = false },
                 onDismiss = { searchVisible = false },

@@ -37,6 +37,82 @@ std::string baseDirOf(const std::string& path) {
     return (slash == std::string::npos) ? std::string() : path.substr(0, slash);
 }
 
+// 去掉 href 的 #锚点、./ 前缀与查询串，并解码 %XX。
+std::string cleanHref(const std::string& raw) {
+    std::string h = raw;
+    const size_t hash = h.find('#');
+    if (hash != std::string::npos) h.resize(hash);
+    const size_t q = h.find('?');
+    if (q != std::string::npos) h.resize(q);
+    std::string dec;
+    dec.reserve(h.size());
+    for (size_t i = 0; i < h.size(); ++i) {
+        if (h[i] == '%' && i + 2 < h.size() &&
+            std::isxdigit(static_cast<unsigned char>(h[i + 1])) &&
+            std::isxdigit(static_cast<unsigned char>(h[i + 2]))) {
+            const auto hexVal = [](char c) -> int {
+                return (c >= '0' && c <= '9') ? c - '0'
+                     : (c >= 'a' && c <= 'f') ? c - 'a' + 10
+                     : c - 'A' + 10;
+            };
+            dec.push_back(static_cast<char>(hexVal(h[i + 1]) * 16 + hexVal(h[i + 2])));
+            i += 2;
+        } else {
+            dec.push_back(h[i]);
+        }
+    }
+    while (!dec.empty() && dec[0] == '/') dec.erase(dec.begin());
+    while (dec.size() >= 2 && dec[0] == '.' && dec[1] == '/') dec.erase(0, 2);
+    return dec;
+}
+
+bool isSpaceByte(char c) {
+    return c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+// 全角空格 U+3000 的 UTF-8 三字节：E3 80 80。
+bool isFullWidthSpaceAt(const std::string& s, size_t i) {
+    return i + 2 < s.size() &&
+           static_cast<unsigned char>(s[i]) == 0xE3 &&
+           static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+           static_cast<unsigned char>(s[i + 2]) == 0x80;
+}
+
+// 解码实体、压缩连续空白（含全角空格）、去首尾空白。
+std::string cleanTitleText(const std::string& raw) {
+    const std::string decoded = decodeHtmlEntities(raw);
+    std::string out;
+    out.reserve(decoded.size());
+    bool pendingSpace = false;
+    for (size_t i = 0; i < decoded.size();) {
+        if (isSpaceByte(decoded[i])) {
+            pendingSpace = true;
+            ++i;
+        } else if (isFullWidthSpaceAt(decoded, i)) {
+            pendingSpace = true;
+            i += 3;
+        } else {
+            if (pendingSpace && !out.empty()) out.push_back(' ');
+            pendingSpace = false;
+            out.push_back(decoded[i++]);
+        }
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+// 收集节点下所有文本（含CDATA），不做空白压缩。
+void collectNodeText(pugi::xml_node node, std::string& out) {
+    for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
+        if (child.type() == pugi::node_element) {
+            if (std::string(child.name()) == "script" || std::string(child.name()) == "style") continue;
+            collectNodeText(child, out);
+        } else if (child.type() == pugi::node_pcdata || child.type() == pugi::node_cdata) {
+            out += child.value();
+        }
+    }
+}
+
 }  // namespace
 
 std::string decodeHtmlEntities(const std::string& text) {
@@ -125,7 +201,8 @@ bool parseContainerOpfPath(const uint8_t* data, size_t len, std::string& out) {
 
 bool parseOpf(const uint8_t* data, size_t len,
               std::vector<std::string>& spineIdRefs,
-              std::vector<ManifestItem>& manifest) {
+              std::vector<ManifestItem>& manifest,
+              std::string* tocIdOut) {
     pugi::xml_document doc;
     if (!doc.load_buffer(data, len)) {
         return false;
@@ -147,6 +224,9 @@ bool parseOpf(const uint8_t* data, size_t len,
     }
 
     pugi::xml_node spineNode = pkg.child("spine");
+    if (tocIdOut != nullptr) {
+        *tocIdOut = spineNode.attribute("toc").value();
+    }
     for (pugi::xml_node itemref = spineNode.child("itemref"); itemref;
          itemref = itemref.next_sibling("itemref")) {
         const char* idref = itemref.attribute("idref").value();
@@ -155,6 +235,58 @@ bool parseOpf(const uint8_t* data, size_t len,
         }
     }
     return true;
+}
+
+std::vector<NcxNavPoint> parseNcxNavPoints(const uint8_t* data, size_t len) {
+    pugi::xml_document doc;
+    if (!doc.load_buffer(data, len)) {
+        return {};
+    }
+    std::vector<NcxNavPoint> points;
+    pugi::xpath_node_set nodes = doc.select_nodes("//navPoint");
+    for (const pugi::xpath_node& xn : nodes) {
+        pugi::xml_node np = xn.node();
+        const std::string src = cleanHref(np.child("content").attribute("src").value());
+        std::string label;
+        collectNodeText(np.child("navLabel"), label);
+        const std::string title = cleanTitleText(label);
+        if (!src.empty() || !title.empty()) {
+            points.push_back({src, title});
+        }
+    }
+    return points;
+}
+
+// 按文档顺序找首个 h1~h6（跳过 head/script/style）。
+bool findFirstHeading(pugi::xml_node node, std::string& out) {
+    for (pugi::xml_node child = node.first_child(); child; child = child.next_sibling()) {
+        if (child.type() != pugi::node_element) continue;
+        const std::string name = child.name();
+        if (name == "script" || name == "style" || name == "head") continue;
+        if (name.size() == 2 && name[0] == 'h' && name[1] >= '1' && name[1] <= '6') {
+            collectNodeText(child, out);
+            return true;
+        }
+        if (findFirstHeading(child, out)) return true;
+    }
+    return false;
+}
+
+std::string extractXhtmlTitle(const uint8_t* data, size_t len) {
+    pugi::xml_document doc;
+    if (!doc.load_buffer(data, len, pugi::parse_default | pugi::parse_ws_pcdata)) {
+        return {};
+    }
+    std::string raw;
+    pugi::xml_node body = doc.select_node("//body").node();
+    if (body) {
+        findFirstHeading(body, raw);
+    }
+    if (raw.empty()) {
+        pugi::xml_node titleNode = doc.select_node("//title").node();
+        if (titleNode) collectNodeText(titleNode, raw);
+    }
+    return cleanTitleText(raw);
 }
 
 void parseOpfMetadata(const uint8_t* data, size_t len, std::string& title, std::string& author) {
