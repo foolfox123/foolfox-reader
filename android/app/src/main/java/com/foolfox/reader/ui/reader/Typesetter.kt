@@ -23,7 +23,7 @@ data class PageLine(
     val charOffset: Long,       // 行首的全局码点偏移
     val endCharOffset: Long,    // 行尾（不含）的全局码点偏移
     val isParagraphEnd: Boolean,// 段末行：不参与两端对齐
-    val isTitle: Boolean = false,// 每章首行：大字号 + 下划线，不做两端对齐
+    val isTitle: Boolean = false,// 每章首行：大字号 + 标题后留白，不做两端对齐
 )
 
 /** 一页渲染数据：排版产物与绘制共用同一套结构。 */
@@ -53,6 +53,9 @@ object Typesetter {
 
     /** 章首行相对正文的字号倍数（排版与绘制共用）。 */
     const val TITLE_SCALE = 1.2f
+
+    /** 章标题后追加的留白，相对正文行高（替代原下划线，拉开标题与正文层次）。 */
+    const val TITLE_AFTER_SPACING = 0.5f
 
     /** 排版与绘制共享的字宽缓存：按字体/字号/加粗失效，LRU 上限控制内存。 */
     private data class WidthKey(val typeface: Typeface?, val textSizePx: Float, val bold: Boolean)
@@ -167,6 +170,7 @@ object Typesetter {
         baseCharOffset: Long,
         cfg: TypesetConfig,
         stopAfterOffset: Long? = null,
+        titleOffsets: Set<Long>? = null,
     ): List<RenderedPage> {
         val fontSizePx = cfg.fontSizeSp * cfg.density * cfg.fontScale
         val lineHeightPx = cfg.lineHeightSp * cfg.density * cfg.fontScale
@@ -238,10 +242,14 @@ object Typesetter {
         }
 
         for (para in paras) {
-            // 每章首行（TXT 章节标题 / EPUB 章内首行）加大加下划线并顶格；
+            // 每章首行（TXT 章节标题 / EPUB 章内首行）加大并顶格；
             // 正文段落首行缩进 2 字。原文空格已在切段时清除，不会叠加。
+            // TXT 传入真章首偏移集合：被降级的空标题行虽形如标题，也按普通正文缩进。
             val isTitlePara = paraIndex == 0
-            val paraIndent = if (isTitlePara || isChapterTitleLine(cps, para.start, para.end)) 0f else indentW
+            val isRealChapterStart = titleOffsets != null && (baseCharOffset + para.start) in titleOffsets
+            val paraIndent = if (isTitlePara || isRealChapterStart ||
+                (titleOffsets == null && isChapterTitleLine(cps, para.start, para.end))
+            ) 0f else indentW
             var pos = para.start
             var firstLineOfPara = true
             while (pos < para.end) {
@@ -312,7 +320,8 @@ object Typesetter {
                         isTitle = isTitleLine,
                     )
                 )
-                y += lineHeight
+                // 章标题行后追加 0.5 倍正文行高的留白（替代下划线），并计入换页判断
+                y += lineHeight + (if (isTitleLine) lineHeightPx * TITLE_AFTER_SPACING else 0f)
                 pageEndOffset = baseCharOffset + lineRelEnd.toLong()
             }
             paraIndex++

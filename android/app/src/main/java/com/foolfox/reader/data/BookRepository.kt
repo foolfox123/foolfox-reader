@@ -299,6 +299,32 @@ class BookRepository(private val context: Context) {
         return idx
     }
 
+    /**
+     * 一次性迁移：TXT 空标题降级后目录项减少，旧进度的 chapterIndex 整体偏移。
+     * charOffset 是全书绝对码点偏移，不受章节切分影响，用它重新映射到新章节索引。
+     */
+    suspend fun migrateTxtBlankTitleProgress() = withContext(Dispatchers.IO) {
+        val prefs = context.getSharedPreferences("reader_settings", Context.MODE_PRIVATE)
+        val key = "txt_blank_title_v3_migrated"
+        if (prefs.getBoolean(key, false)) return@withContext
+        try {
+            val progressDao = db.progressDao()
+            for (p in progressDao.allOnce()) {
+                val book = bookDao.byId(p.bookId) ?: continue
+                if (!book.relativePath.endsWith(".txt", ignoreCase = true)) continue
+                val offsets = chapterOffsets(absolutePath(book))
+                if (offsets.isEmpty()) continue
+                val newIndex = chapterIndexFor(offsets, p.charOffset)
+                if (newIndex != p.chapterIndex) {
+                    progressDao.save(p.copy(chapterIndex = newIndex))
+                }
+            }
+            prefs.edit().putBoolean(key, true).apply()
+        } catch (e: Exception) {
+            Log.e(TAG, "migrateTxtBlankTitleProgress failed", e)
+        }
+    }
+
     /** 把旧版 books/ 下的书（不含字体）迁移到 books1/，保留相对路径；字体由 FontRepository 迁到 books1/fonts。 */
     private fun migrateLegacyBooks(root: File) {
         val legacy = File(root, LEGACY_BOOKS)

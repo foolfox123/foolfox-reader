@@ -141,7 +141,13 @@ bool TxtParser::open(const std::string& path) {
     // 前 10 行规则只是候选过滤/防误判，绝不能把文件开头的正文整段裁掉：
     // 许多小说的第一章就在前 10 行，旧实现从第一个候选开始切段，导致第一章整段丢失。
     constexpr size_t kMinChapterHits = 3;   // 命中 < 3 → 整篇单章（防散文/短文误判）
-    constexpr size_t kDedupGap = 100;        // 目录去重：相邻章节间隔 < 100 码点视为重复
+
+    struct Candidate {
+        size_t offset;      // 标题行起始码点偏移
+        size_t afterLine;   // 标题行之后（跳过换行）的码点偏移
+        std::string title;
+    };
+    std::vector<Candidate> candidates;
 
     size_t pos = 0;
     while (pos <= text.size()) {
@@ -151,7 +157,15 @@ bool TxtParser::open(const std::string& path) {
         }
         std::string title;
         if (matchChapterTitle(text.substr(pos, lineEnd - pos), title)) {
-            spans.push_back({pos, title});
+            size_t after = lineEnd;
+            if (after < text.size()) {
+                if (text[after] == U'\r' && after + 1 < text.size() && text[after + 1] == U'\n') {
+                    after += 2;
+                } else {
+                    after += 1;
+                }
+            }
+            candidates.push_back({pos, after, std::move(title)});
         }
         if (lineEnd >= text.size()) {
             break;
@@ -164,26 +178,32 @@ bool TxtParser::open(const std::string& path) {
         }
     }
 
-    // 全文投票：命中数不足则整篇作为单章。
-    if (spans.size() < kMinChapterHits) {
-        spans.clear();
+    // 全文投票：命中数不足则整篇作为单章（在降级之前执行，避免短篇被误合并）。
+    if (candidates.size() < kMinChapterHits) {
+        candidates.clear();
     }
 
-    // 目录去重：相邻章节起始偏移间隔过近的视为重复（目录页重复项），保留前者。
-    if (spans.size() >= 2) {
-        std::vector<ChapterSpan> dedup;
-        dedup.push_back(spans[0]);
-        for (size_t i = 1; i < spans.size(); ++i) {
-            size_t prev = dedup.back().offset;
-            if (spans[i].offset >= prev && spans[i].offset - prev < kDedupGap) {
-                continue; // 过近，丢弃
+    // 空标题降级（取代旧的 <100 码点留前删后目录去重）：
+    // 若某候选与下一个候选之间只有空白（换行 + 半角/全角/不换行空格、Tab、BOM），
+    // 该候选不做标题对待，文字并入上一章末尾；后一个候选上位。
+    // 链式向前看一次判定；文件末尾最后一个候选无后继标题，即使后面全空白也保留。
+    // 目录页连续标题行因此整体降级并入第一章开头，只留真正有正文的章标题。
+    auto onlyBlankBetween = [&text](size_t from, size_t to) {
+        for (size_t k = from; k < to; ++k) {
+            char32_t c = text[k];
+            if (!isLineBreak(c) && c != U' ' && c != U'\t' &&
+                c != kFullWidthSpace && c != U'\u00A0' && c != kBom) {
+                return false;
             }
-            dedup.push_back(spans[i]);
         }
-        spans.swap(dedup);
-        // 去重后仍不足阈值则单章
-        if (spans.size() < kMinChapterHits) {
-            spans.clear();
+        return true;
+    };
+
+    for (size_t i = 0; i < candidates.size(); ++i) {
+        bool demote = (i + 1 < candidates.size()) &&
+                      onlyBlankBetween(candidates[i].afterLine, candidates[i + 1].offset);
+        if (!demote) {
+            spans.push_back({candidates[i].offset, candidates[i].title});
         }
     }
 

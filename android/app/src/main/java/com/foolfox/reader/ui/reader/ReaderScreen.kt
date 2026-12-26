@@ -171,6 +171,8 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
     val turnProgress = remember { Animatable(0f) }
     var turnJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
     var turnPending by remember { mutableStateOf(false) }
+    // 本次翻页是否跨章（跨章拖动松手需原子提交预排好的相邻章页列表）
+    var turnCrossChapter by remember { mutableStateOf(false) }
 
     val bgColor = theme.background
     val fgColor = theme.foreground
@@ -219,6 +221,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
         turnDir = dir
         turnPhase = phase
         dragProgress = 0f
+        turnCrossChapter = targetOverride != null
         return true
     }
 
@@ -229,11 +232,25 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
         turnPhase = 0
         dragProgress = 0f
         turnPending = false
+        turnCrossChapter = false
+    }
+
+    /** 跨章点击动画：与章内同一条 560ms 曲线，结束后原子提交预排好的目标章页列表。 */
+    fun playCrossTurn(dir: Int) {
+        turnJob = scope.launch {
+            turnProgress.snapTo(0f)
+            turnProgress.animateTo(1f, animationSpec = tween(560, easing = FastOutSlowInEasing))
+            val committed = vm.commitTurnTarget(dir)
+            endTurn()
+            if (!committed) {
+                if (dir > 0) vm.nextPage() else vm.prevPage()
+            }
+        }
     }
 
     /**
-     * 点击翻页：同章内做 560ms 两页平移动画；跨章先预取相邻章目标页再播同一动画，
-     * 预取超时/失败则降级为直接切页。
+     * 点击翻页：同章内做 560ms 两页平移动画；跨章优先命中后台预排缓存并播同一动画，
+     * 未命中仅短等 150ms，超时/失败则降级为直接切页。
      * 动画中再次点击：先把当前动画立即提交到目标页，再发起新的翻页，不吞操作。
      */
     fun tapTurn(dir: Int) {
@@ -265,23 +282,22 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
             }
             return
         }
-        // 跨章：异步预取相邻章完整排版的目标页（最多等 1000ms），拿到后播放与章内一致的平移动画
+        // 跨章：优先命中后台预排缓存（零等待与章内同构）；未命中仅短等 150ms
+        val instantTarget = vm.resolveAdjacentTurn(dir)
+        if (instantTarget != null && beginTurn(dir, 1, instantTarget)) {
+            playCrossTurn(dir)
+            return
+        }
         turnPending = true
         turnJob = scope.launch {
             val target = try {
-                kotlinx.coroutines.withTimeoutOrNull(1000L) { vm.prepareTurnTarget(dir) }
+                kotlinx.coroutines.withTimeoutOrNull(150L) { vm.prepareTurnTarget(dir) }
             } catch (e: Exception) {
                 null
             }
             if (target != null && beginTurn(dir, 1, target)) {
                 turnPending = false
-                turnProgress.snapTo(0f)
-                turnProgress.animateTo(1f, animationSpec = tween(560, easing = FastOutSlowInEasing))
-                val committed = vm.commitTurnTarget(dir)
-                endTurn()
-                if (!committed) {
-                    if (dir > 0) vm.nextPage() else vm.prevPage()
-                }
+                playCrossTurn(dir)
             } else {
                 turnPending = false
                 vm.cancelPendingTurn()
@@ -307,8 +323,12 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
             turnProgress.snapTo(p)
             if (commit) {
                 turnProgress.animateTo(1f, animationSpec = tween(duration, easing = ViscousFluidEasing))
+                val cross = turnCrossChapter
+                val committed = if (cross) vm.commitTurnTarget(d) else false
                 endTurn()
-                if (d > 0) vm.nextPage() else vm.prevPage()
+                if (!cross || !committed) {
+                    if (d > 0) vm.nextPage() else vm.prevPage()
+                }
             } else {
                 turnProgress.animateTo(0f, animationSpec = tween(duration, easing = ViscousFluidEasing))
                 endTurn()
@@ -430,8 +450,10 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                             lastTime = now
                             if (!dragging && abs(dxTotal) > touchSlop) {
                                 // 判定为水平拖动：按方向发起翻页（左滑=下一页，右滑=上一页）
+                                // 章内无目标页时，若相邻章预排缓存命中则允许跨章拖动，与章内同曲线
                                 val dir = if (dxTotal < 0f) 1 else -1
-                                dragging = beginTurn(dir, 2)
+                                dragging = beginTurn(dir, 2) ||
+                                    (vm.resolveAdjacentTurn(dir)?.let { beginTurn(dir, 2, it) } == true)
                             }
                             if (dragging) {
                                 // 位移→进度，跟手平移；左滑 dxTotal<0 对应 dir=1
@@ -736,14 +758,12 @@ private fun PageContent(
     }
 }
 
-/** 一页绘制所需的样式（正文/章标题 Paint、基线、下划线、边距）。 */
+/** 一页绘制所需的样式（正文/章标题 Paint、基线、边距）。 */
 private data class PageDrawStyle(
     val paint: Paint,
     val baselineInLine: Float,
     val titlePaint: Paint?,
     val titleBaselineInLine: Float,
-    val underlinePaint: Paint?,
-    val underlineOffset: Float,
     val translateX: Float,
     val translateY: Float,
 )
@@ -776,26 +796,18 @@ private fun buildPageStyle(
     val lineHeightPx = Typesetter.lineHeightSp(fontSize, lineSpacingExtra) * density.density * density.fontScale
     val fm = paint.fontMetrics
     val baselineInLine = (lineHeightPx - (fm.descent - fm.ascent)) / 2f - fm.ascent
-    // 每章首行：1.2× 字号 + 下划线，继承正文字体/颜色/加粗
+    // 每章首行：1.2× 字号，继承正文字体/颜色/加粗；标题后留白由排版引擎计入 y
     val titleSizePx = textSizePx * Typesetter.TITLE_SCALE
     val titlePaint = Paint(paint).apply { textSize = titleSizePx }
     val titleLineHeightPx = lineHeightPx * Typesetter.TITLE_SCALE
     val titleFm = titlePaint.fontMetrics
     val titleBaselineInLine =
         (titleLineHeightPx - (titleFm.descent - titleFm.ascent)) / 2f - titleFm.ascent
-    // 下划线相对基线的偏移与线宽随字号缩放（不依赖 API 29+ 的 Paint.getUnderlinePosition）
-    val underlineOffset = titleSizePx * 0.12f
-    val underlinePaint = Paint(titlePaint).apply {
-        style = Paint.Style.STROKE
-        strokeWidth = (titleSizePx * 0.06f).coerceAtLeast(1f)
-    }
     return PageDrawStyle(
         paint = paint,
         baselineInLine = baselineInLine,
         titlePaint = titlePaint,
         titleBaselineInLine = titleBaselineInLine,
-        underlinePaint = underlinePaint,
-        underlineOffset = underlineOffset,
         translateX = (leftMargin + extraLeftDp) * density.density,
         translateY = 56f * density.density,
     )
@@ -912,10 +924,8 @@ internal fun PageBody(
     }
     val paint = style.paint
     val titlePaint = style.titlePaint
-    val underlinePaint = style.underlinePaint
     val baselineInLine = style.baselineInLine
     val titleBaselineInLine = style.titleBaselineInLine
-    val underlineOffset = style.underlineOffset
     val translateX = style.translateX
     val translateY = style.translateY
     Canvas(modifier = Modifier.fillMaxSize()) {
@@ -937,15 +947,6 @@ internal fun PageBody(
                         native.drawText(m.chars[k], x, baseline, p)
                         x += m.widths[k] + line.gap
                     }
-                }
-                // 每章首行下划线：宽度覆盖该行实际字宽（标题行不做两端对齐，gap=0）
-                if (useTitle && underlinePaint != null) {
-                    var lineWidth = 0f
-                    for (w in m.widths) lineWidth += w
-                    lineWidth += line.gap * maxOf(0, m.widths.size - 1)
-                    val uy = baseline + underlineOffset
-                    val startX = translateX + line.x
-                    native.drawLine(startX, uy, startX + lineWidth, uy, underlinePaint)
                 }
             }
         }
