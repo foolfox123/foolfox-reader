@@ -49,7 +49,7 @@ bool isForbiddenAtLineStart(char32_t c) {
 bool isForbiddenAtLineEnd(char32_t c) {
     // 行尾禁则：左引号、左括号、左书名号等
     return c == U'（' || c == U'‘' || c == U'“' || c == U'『' || c == U'「' ||
-           c == U'《' || c == U'【' || c == U'（' ||
+           c == U'《' || c == U'【' ||
            c == U'(' || c == U'[' || c == U'{';
 }
 
@@ -192,10 +192,6 @@ std::vector<Page> Typesetter::paginate(const std::u32string& text, size_t baseCh
             y += lineHeight;
             ++linesInPage;
             pageHasContent = true;
-
-            if (!pageHasContent) {
-                pageStartOffset = paraOffset + lineStart;
-            }
         }
     }
 

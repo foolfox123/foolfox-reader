@@ -1,6 +1,7 @@
 package com.foolfox.reader.ui
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -10,7 +11,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.ViewModelStoreOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.viewmodel.compose.LocalViewModelStoreOwner
 import com.foolfox.reader.data.BookEntity
 import com.foolfox.reader.data.BookRepository
 import com.foolfox.reader.ui.reader.ReaderScreen
@@ -59,7 +63,19 @@ fun AppNavigation() {
 
     val book = readingBook
     if (book != null) {
-        ReaderScreen(book = book, onBack = { readingBook = null })
+        // 每本书独立 ViewModelStore：退出阅读页立即 clear() 触发 onCleared()（落盘进度、取消任务、反注册缓存），
+        // 避免按 book.id 的实例常驻 Activity ViewModelStore，每读一本累积一份章节正文 LRU。
+        val readerStore = remember(book.id) { ViewModelStore() }
+        DisposableEffect(readerStore) {
+            onDispose { readerStore.clear() }
+        }
+        CompositionLocalProvider(
+            LocalViewModelStoreOwner provides object : ViewModelStoreOwner {
+                override val viewModelStore: ViewModelStore = readerStore
+            },
+        ) {
+            ReaderScreen(book = book, onBack = { readingBook = null })
+        }
     } else {
         ShelfScreen(
             currentShelf = currentShelf,

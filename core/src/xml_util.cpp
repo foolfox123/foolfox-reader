@@ -13,30 +13,6 @@ namespace reader {
 
 namespace {
 
-// 去掉路径前的 "./" 等前缀，规范化为 ZIP 内路径。
-std::string normalizeHref(const std::string& baseDir, const std::string& href) {
-    std::string h = href;
-    const size_t hash = h.find('#');
-    if (hash != std::string::npos) {
-        h.resize(hash);
-    }
-    while (!h.empty() && h[0] == '/') {
-        h.erase(h.begin());
-    }
-    while (h.size() >= 2 && h[0] == '.' && h[1] == '/') {
-        h.erase(0, 2);
-    }
-    if (baseDir.empty()) {
-        return h;
-    }
-    return baseDir + "/" + h;
-}
-
-std::string baseDirOf(const std::string& path) {
-    const size_t slash = path.find_last_of('/');
-    return (slash == std::string::npos) ? std::string() : path.substr(0, slash);
-}
-
 // 去掉 href 的 #锚点、./ 前缀与查询串，并解码 %XX。
 std::string cleanHref(const std::string& raw) {
     std::string h = raw;

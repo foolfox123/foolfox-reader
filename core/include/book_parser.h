@@ -28,8 +28,8 @@ public:
     // 返回章节列表（const 引用，避免每次 JNI 调用复制整张表）。
     virtual const std::vector<Chapter>& chapters() const = 0;
 
-    // 返回指定章节的正文（Unicode 码点序列）。允许按需处理并缓存单章结果。
-    virtual std::u32string chapterText(size_t index) = 0;
+    // 返回指定章节的正文（Unicode 码点序列，const 引用避免整章复制）。
+    virtual const std::u32string& chapterText(size_t index) = 0;
 
     // 返回指定章节的码点长度，不复制正文（供全书总字数统计）。
     virtual size_t chapterLength(size_t index) const = 0;

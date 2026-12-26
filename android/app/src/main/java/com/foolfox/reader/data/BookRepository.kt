@@ -2,6 +2,7 @@ package com.foolfox.reader.data
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.util.Log
 import com.foolfox.reader.nativebridge.ReaderCore
@@ -10,6 +11,7 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 
 /**
@@ -71,10 +73,87 @@ class BookRepository(private val context: Context) {
     }
 
     /**
+     * 递归收集 SAF 目录树中的文件 URI（扁平化，不保留子目录）：限深 6 层、
+     * 单次最多 500 个文件 / 1 GB，超出立即停止并置 capped=true，由 UI 提示分批导入。
+     * 直接用 DocumentsContract 查询，不引入额外依赖；只读 content:// URI，不申请存储权限、不取持久目录权限。
+     */
+    fun collectTreeFiles(treeUri: Uri): TreeCollectResult {
+        val cr = context.contentResolver
+        val rootId = try {
+            DocumentsContract.getTreeDocumentId(treeUri)
+        } catch (e: Exception) {
+            Log.w(TAG, "collectTreeFiles invalid treeUri", e)
+            return TreeCollectResult(capped = true, emptyReason = "无法读取该文件夹")
+        }
+        val uris = ArrayList<Uri>()
+        var totalBytes = 0L
+        var capped = false
+        var sawEntry = false
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_MIME_TYPE,
+            DocumentsContract.Document.COLUMN_SIZE,
+        )
+
+        fun walk(parentId: String, depth: Int) {
+            if (capped || depth > TREE_MAX_DEPTH) return
+            val childrenUri = try {
+                DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentId)
+            } catch (e: Exception) {
+                Log.w(TAG, "collectTreeFiles buildChildUri failed", e)
+                return
+            }
+            val cursor = try {
+                cr.query(childrenUri, projection, null, null, null)
+            } catch (e: Exception) {
+                Log.w(TAG, "collectTreeFiles query failed", e)
+                null
+            } ?: return
+            val subDirs = ArrayList<String>()
+            cursor.use { c ->
+                val idIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                val mimeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                val sizeIdx = c.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                while (!capped && c.moveToNext()) {
+                    if (idIdx < 0) break
+                    val docId = c.getString(idIdx) ?: continue
+                    sawEntry = true
+                    val mime = if (mimeIdx >= 0) c.getString(mimeIdx) else null
+                    if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                        subDirs.add(docId)
+                    } else {
+                        val size = if (sizeIdx >= 0) c.getLong(sizeIdx).coerceAtLeast(0L) else 0L
+                        if (uris.size >= TREE_MAX_FILES || totalBytes + size > TREE_MAX_BYTES) {
+                            capped = true
+                            break
+                        }
+                        uris.add(DocumentsContract.buildDocumentUriUsingTree(treeUri, docId))
+                        totalBytes += size
+                    }
+                }
+            }
+            for (sub in subDirs) {
+                if (capped) return
+                walk(sub, depth + 1)
+            }
+        }
+        walk(rootId, 0)
+        val emptyReason = if (!sawEntry && uris.isEmpty() && !capped) {
+            "所选文件夹为空，或系统未返回文件列表"
+        } else null
+        return TreeCollectResult(uris, capped, totalBytes, emptyReason)
+    }
+
+    /**
      * 从系统文件选择器导入文件：txt/epub → books1，ttf/otf/ttc → books1/fonts。
      * 只读 content:// URI，不申请任何存储权限；同名自动改名递增保存，非白名单扩展名拒绝。
+     * onProgress / shouldCancel 供文件夹批量导入显示进度与随时取消（沿用同一套复制逻辑）。
      */
-    suspend fun importUris(uris: List<Uri>): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun importUris(
+        uris: List<Uri>,
+        onProgress: ((index: Int, total: Int, name: String) -> Unit)? = null,
+        shouldCancel: (() -> Boolean)? = null,
+    ): ImportResult = withContext(Dispatchers.IO) {
         val root = context.getExternalFilesDir(null)
             ?: return@withContext ImportResult(failed = uris.size)
         val booksDir = File(root, SHELF_BOOKS1).apply { mkdirs() }
@@ -83,12 +162,18 @@ class BookRepository(private val context: Context) {
         var renamed = 0
         var rejected = 0
         var failed = 0
-        for (uri in uris) {
+        var cancelled = false
+        for ((idx, uri) in uris.withIndex()) {
+            if (shouldCancel?.invoke() == true) {
+                cancelled = true
+                break
+            }
             val rawName = displayName(uri)?.trim()?.replace(Regex("[\\/:*?\"<>|]"), "_")
             if (rawName.isNullOrBlank() || !rawName.contains('.')) {
                 rejected++
                 continue
             }
+            onProgress?.invoke(idx + 1, uris.size, rawName)
             val ext = rawName.substringAfterLast('.').lowercase(Locale.ROOT)
             val dir = when (ext) {
                 "txt", "epub" -> booksDir
@@ -102,19 +187,41 @@ class BookRepository(private val context: Context) {
             if (dst.name != rawName) renamed++
             try {
                 val input = context.contentResolver.openInputStream(uri)
-                    ?: throw java.io.IOException("openInputStream returned null")
+                    ?: throw IOException("openInputStream returned null")
                 input.use { inp ->
-                    dst.outputStream().use { out -> inp.copyTo(out, 64 * 1024) }
+                    dst.outputStream().use { out ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            if (shouldCancel?.invoke() == true) throw ImportCancelled()
+                            val n = inp.read(buf)
+                            if (n < 0) break
+                            out.write(buf, 0, n)
+                        }
+                    }
                 }
                 imported++
+            } catch (e: ImportCancelled) {
+                // 取消：删除当前未写完的目标，已完成的文件保留
+                dst.delete()
+                cancelled = true
+                break
             } catch (e: Exception) {
                 Log.w(TAG, "importUris failed: $rawName", e)
                 dst.delete()
                 failed++
             }
         }
-        ImportResult(imported, renamed, rejected, failed)
+        ImportResult(imported, renamed, rejected, failed, cancelled)
     }
+
+    private class ImportCancelled : Exception()
+
+    data class TreeCollectResult(
+        val uris: List<Uri> = emptyList(),
+        val capped: Boolean = false,
+        val totalBytes: Long = 0L,
+        val emptyReason: String? = null,
+    )
 
     private fun displayName(uri: Uri): String? {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
@@ -144,6 +251,7 @@ class BookRepository(private val context: Context) {
         val renamed: Int = 0,
         val rejected: Int = 0,
         val failed: Int = 0,
+        val cancelled: Boolean = false,
     )
 
     /**
@@ -235,6 +343,9 @@ class BookRepository(private val context: Context) {
         const val LEGACY_BOOKS = "books"
         val SHELVES = listOf(SHELF_BOOKS1, SHELF_BOOKS2)
         private const val TAG = "ReaderScan"
+        private const val TREE_MAX_DEPTH = 6
+        private const val TREE_MAX_FILES = 500
+        private const val TREE_MAX_BYTES = 1024L * 1024L * 1024L
     }
 
     private fun parseMeta(path: String, fallbackTitle: String): Meta = try {
@@ -315,21 +426,25 @@ class BookRepository(private val context: Context) {
         val src = File(absolutePath(book))
         val dstDir = File(root, targetShelf).apply { mkdirs() }
         val dst = File(dstDir, book.relativePath)
+        var renamed = false
         if (src.exists()) {
             dst.parentFile?.mkdirs()
-            if (dst.exists() && !dst.delete()) {
-                Log.w(TAG, "move: failed to overwrite ${dst.absolutePath}")
-                return@withContext false
-            }
-            val moved = src.renameTo(dst)
+            // 目标书架已有同名文件时自动改名保留，绝不静默覆盖删除已有书。
+            val finalDst = if (dst.exists()) uniqueDestination(dst.parentFile!!, dst.name) else dst
+            renamed = finalDst != dst
+            val moved = src.renameTo(finalDst)
             if (!moved) {
                 try {
-                    src.copyTo(dst, overwrite = true)
+                    src.copyTo(finalDst, overwrite = false)
                     src.delete()
                 } catch (e: Exception) {
                     Log.e(TAG, "move: failed ${src.absolutePath}", e)
                     return@withContext false
                 }
+            }
+            if (renamed) {
+                val newRel = dstDir.toPath().relativize(finalDst.toPath()).toString().replace('\\', '/')
+                bookDao.renameWithPath(book.id, book.title, newRel)
             }
         }
         bookDao.setShelf(book.id, targetShelf)

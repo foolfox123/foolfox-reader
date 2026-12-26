@@ -29,7 +29,14 @@ class ShelfViewModel(private val repo: BookRepository) : ViewModel() {
     suspend fun scanBooks(): Int = repo.scanBooks().added
 
     /** 从系统文件选择器导入书籍或字体，返回导入结果。 */
-    suspend fun importFiles(uris: List<Uri>): BookRepository.ImportResult = repo.importUris(uris)
+    suspend fun importFiles(
+        uris: List<Uri>,
+        onProgress: ((index: Int, total: Int, name: String) -> Unit)? = null,
+        shouldCancel: (() -> Boolean)? = null,
+    ): BookRepository.ImportResult = repo.importUris(uris, onProgress, shouldCancel)
+
+    /** 递归收集目录树中的可导入文件 URI。 */
+    fun collectTree(treeUri: Uri): BookRepository.TreeCollectResult = repo.collectTreeFiles(treeUri)
 
     fun delete(book: BookEntity) {
         viewModelScope.launch { repo.delete(book) }

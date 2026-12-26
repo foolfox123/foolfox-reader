@@ -118,6 +118,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
     val chapters by vm.chapters.collectAsState()
     val error by vm.error.collectAsState()
     val searchHits by vm.searchHits.collectAsState()
+    val searchStatus by vm.searchStatus.collectAsState()
 
     var menuVisible by remember { mutableStateOf(false) }
     var panel by remember { mutableStateOf<ReaderPanel?>(null) }
@@ -205,10 +206,15 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
      */
     fun beginTurn(dir: Int, phase: Int, targetOverride: RenderedPage? = null): Boolean {
         if (turnDir != 0) return false
+        if (targetOverride != null && !vm.isPendingTurnValid(dir)) return false
         val ps = vm.pages.value
         val idx = vm.pageIndex.value
         val target = targetOverride ?: (ps.getOrNull(idx + dir) ?: return false)
         val cur = ps.getOrNull(idx) ?: return false
+        // 拒绝同页动画（过期预取或状态已切到目标页）：否则表现为「停一下再翻」
+        if (cur.startCharOffset == target.startCharOffset &&
+            cur.endCharOffset == target.endCharOffset
+        ) return false
         turnPages = cur to target
         turnDir = dir
         turnPhase = phase
@@ -232,14 +238,18 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
      */
     fun tapTurn(dir: Int) {
         if (turnDir != 0) {
-            // 结束当前动画：立即提交到目标页
+            // 结束当前动画：跨章必须先原子提交预取目标，否则 vm.nextPage() 只会启动
+            // 异步 loadChapter，与本次点击的 prepareTurnTarget 争用导致「首页停一下」
             turnJob?.cancel()
             val pendingDir = turnDir
             endTurn()
-            if (pendingDir > 0) vm.nextPage() else vm.prevPage()
+            if (!vm.commitTurnTarget(pendingDir)) {
+                if (pendingDir > 0) vm.nextPage() else vm.prevPage()
+            }
         } else if (turnPending) {
             turnJob?.cancel()
             endTurn()
+            vm.cancelPendingTurn()
         }
         if (hasTarget(dir)) {
             if (!beginTurn(dir, 1)) {
@@ -255,11 +265,11 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
             }
             return
         }
-        // 跨章：异步预取相邻章目标页（最多等 350ms），拿到后播放与章内一致的平移动画
+        // 跨章：异步预取相邻章完整排版的目标页（最多等 1000ms），拿到后播放与章内一致的平移动画
         turnPending = true
         turnJob = scope.launch {
             val target = try {
-                kotlinx.coroutines.withTimeoutOrNull(350L) { vm.prepareTurnTarget(dir) }
+                kotlinx.coroutines.withTimeoutOrNull(1000L) { vm.prepareTurnTarget(dir) }
             } catch (e: Exception) {
                 null
             }
@@ -274,6 +284,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                 }
             } else {
                 turnPending = false
+                vm.cancelPendingTurn()
                 if (dir > 0) vm.nextPage() else vm.prevPage()
             }
         }
@@ -330,6 +341,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
         if (turnDir != 0 || turnPending) {
             turnJob?.cancel()
             endTurn()
+            vm.cancelPendingTurn()
         }
         // 直接读 VM 当前值判断边界，避免闭包捕获旧状态
         val atStart = vm.pageIndex.value <= 0 && vm.chapterIndex.value <= 0
@@ -668,9 +680,11 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
             SearchPanel(
                 hits = searchHits,
                 chapters = chapters,
-                onSearch = { keyword -> scope.launch { vm.search(keyword) } },
+                status = searchStatus,
+                onSearch = { keyword -> vm.search(keyword) },
+                onStop = { vm.cancelSearch() },
                 onHitClick = { hit -> vm.jumpToHit(hit); searchVisible = false },
-                onDismiss = { searchVisible = false },
+                onDismiss = { vm.cancelSearch(); searchVisible = false },
             )
         }
 
@@ -722,10 +736,14 @@ private fun PageContent(
     }
 }
 
-/** 一页绘制所需的样式（Paint/基线/边距），普通显示与离屏 Bitmap 共用同一套。 */
+/** 一页绘制所需的样式（正文/章标题 Paint、基线、下划线、边距）。 */
 private data class PageDrawStyle(
     val paint: Paint,
     val baselineInLine: Float,
+    val titlePaint: Paint?,
+    val titleBaselineInLine: Float,
+    val underlinePaint: Paint?,
+    val underlineOffset: Float,
     val translateX: Float,
     val translateY: Float,
 )
@@ -758,9 +776,26 @@ private fun buildPageStyle(
     val lineHeightPx = Typesetter.lineHeightSp(fontSize, lineSpacingExtra) * density.density * density.fontScale
     val fm = paint.fontMetrics
     val baselineInLine = (lineHeightPx - (fm.descent - fm.ascent)) / 2f - fm.ascent
+    // 每章首行：1.2× 字号 + 下划线，继承正文字体/颜色/加粗
+    val titleSizePx = textSizePx * Typesetter.TITLE_SCALE
+    val titlePaint = Paint(paint).apply { textSize = titleSizePx }
+    val titleLineHeightPx = lineHeightPx * Typesetter.TITLE_SCALE
+    val titleFm = titlePaint.fontMetrics
+    val titleBaselineInLine =
+        (titleLineHeightPx - (titleFm.descent - titleFm.ascent)) / 2f - titleFm.ascent
+    // 下划线相对基线的偏移与线宽随字号缩放（不依赖 API 29+ 的 Paint.getUnderlinePosition）
+    val underlineOffset = titleSizePx * 0.12f
+    val underlinePaint = Paint(titlePaint).apply {
+        style = Paint.Style.STROKE
+        strokeWidth = (titleSizePx * 0.06f).coerceAtLeast(1f)
+    }
     return PageDrawStyle(
         paint = paint,
         baselineInLine = baselineInLine,
+        titlePaint = titlePaint,
+        titleBaselineInLine = titleBaselineInLine,
+        underlinePaint = underlinePaint,
+        underlineOffset = underlineOffset,
         translateX = (leftMargin + extraLeftDp) * density.density,
         translateY = 56f * density.density,
     )
@@ -873,10 +908,14 @@ internal fun PageBody(
     }
     // 只在页面/字体/字号/加粗变化时测量一次；翻页动画的每一帧复用这些字宽
     val lineMetrics = remember(lines, textSizePx, typeface, bold) {
-        Typesetter.computeLineDrawMetrics(lines, style.paint)
+        Typesetter.computeLineDrawMetrics(lines, style.paint, style.titlePaint)
     }
     val paint = style.paint
+    val titlePaint = style.titlePaint
+    val underlinePaint = style.underlinePaint
     val baselineInLine = style.baselineInLine
+    val titleBaselineInLine = style.titleBaselineInLine
+    val underlineOffset = style.underlineOffset
     val translateX = style.translateX
     val translateY = style.translateY
     Canvas(modifier = Modifier.fillMaxSize()) {
@@ -885,17 +924,28 @@ internal fun PageBody(
             for (i in lines.indices) {
                 val line = lines[i]
                 val m = lineMetrics[i]
+                val useTitle = line.isTitle && titlePaint != null
+                val p = if (useTitle) titlePaint ?: paint else paint
                 // line.y / indentX / gap 均为排版引擎算好的 px，绘制时直接使用，不再乘 density
-                val baseline = translateY + line.y + baselineInLine
+                val baseline = translateY + line.y + if (useTitle) titleBaselineInLine else baselineInLine
                 var x = translateX + line.x
                 // 段末行无两端对齐字距：整行一次 drawText，减少逐字调用（并让字体 kerning 生效）
                 if (line.isParagraphEnd && line.gap == 0f) {
-                    native.drawText(line.text, x, baseline, paint)
+                    native.drawText(line.text, x, baseline, p)
                 } else {
                     for (k in m.chars.indices) {
-                        native.drawText(m.chars[k], x, baseline, paint)
+                        native.drawText(m.chars[k], x, baseline, p)
                         x += m.widths[k] + line.gap
                     }
+                }
+                // 每章首行下划线：宽度覆盖该行实际字宽（标题行不做两端对齐，gap=0）
+                if (useTitle && underlinePaint != null) {
+                    var lineWidth = 0f
+                    for (w in m.widths) lineWidth += w
+                    lineWidth += line.gap * maxOf(0, m.widths.size - 1)
+                    val uy = baseline + underlineOffset
+                    val startX = translateX + line.x
+                    native.drawLine(startX, uy, startX + lineWidth, uy, underlinePaint)
                 }
             }
         }

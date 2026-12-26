@@ -12,7 +12,9 @@ import com.foolfox.reader.nativebridge.ReaderCore
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -32,6 +34,14 @@ data class SearchHit(
     val context: String,
     val matchStart: Int,
     val matchLen: Int,
+)
+
+/** 流式搜索状态：running 结果逐批追加，可停止；capped 表示达到软上限。 */
+data class SearchStatus(
+    val running: Boolean = false,
+    val scannedPercent: Float = 0f,
+    val capped: Boolean = false,
+    val hasSearched: Boolean = false,
 )
 
 /**
@@ -77,6 +87,10 @@ class ReaderViewModel(
 
     private val _searchHits = MutableStateFlow<List<SearchHit>>(emptyList())
     val searchHits: StateFlow<List<SearchHit>> = _searchHits
+
+    private val _searchStatus = MutableStateFlow(SearchStatus())
+    val searchStatus: StateFlow<SearchStatus> = _searchStatus
+    private var searchJob: Job? = null
 
     private val bookPath = com.foolfox.reader.data.BookRepository(context).absolutePath(book)
 
@@ -262,6 +276,7 @@ class ReaderViewModel(
             density = metrics.density,
             fontScale = fontScale,
             bold = bold,
+            titleScale = Typesetter.TITLE_SCALE,
         )
         return Typesetter.paginate(cps, baseOffset, cfg, stopAfterOffset)
     }
@@ -522,9 +537,11 @@ class ReaderViewModel(
             return@withContext null
         }
         val chapter = withContext(Dispatchers.IO) { readChapter(targetChapter) } ?: return@withContext null
+        // 读章挂起期间阅读位置可能已变化（如连点触发后台切章），过期预取直接丢弃
+        if (_chapterIndex.value != fromChapter || _pageIndex.value != fromPage) return@withContext null
         val lp = layoutParams
-        // 向后跨章只需动画目标首页：排到覆盖 0 偏移的第一页即停，降低 350ms 预取超时内的 CPU 尖峰；
-        // 提交后由 relayoutFullChapter 在后台补齐本章全部页。向前跨章取末页，仍需整章排版。
+        // 跨章一次排完整章：避免「只有首页」的残缺页列表引发后续翻页误判跨章，
+        // 也避免提交后再后台补排与用户翻页争 CPU 导致卡顿/丢动画（跳转预览仍按需提前终止）。
         val rendered = doTypeset(
             cps = chapter.cps,
             baseOffset = chapter.charOffset,
@@ -533,10 +550,10 @@ class ReaderViewModel(
             leftMarginDp = lp.leftMargin,
             fontItem = currentFontItem,
             availHeightDp = lp.availHeight,
-            stopAfterOffset = if (dir > 0) 0L else null,
             bold = lp.bold,
         )
         if (rendered.isEmpty()) return@withContext null
+        if (_chapterIndex.value != fromChapter || _pageIndex.value != fromPage) return@withContext null
         val targetPageIndex = if (dir > 0) 0 else rendered.lastIndex
         pendingTurnTarget = PendingTurn(
             fromChapter = fromChapter,
@@ -545,9 +562,19 @@ class ReaderViewModel(
             chapterIndex = targetChapter,
             pages = rendered,
             pageIndex = targetPageIndex,
-            needsFullTypeset = dir > 0,
         )
         rendered[targetPageIndex]
+    }
+
+    /** 跨章预取结果与当前阅读位置是否仍匹配。 */
+    fun isPendingTurnValid(dir: Int): Boolean {
+        val p = pendingTurnTarget ?: return false
+        return p.dir == dir && p.fromChapter == _chapterIndex.value && p.fromPage == _pageIndex.value
+    }
+
+    /** 取消尚未提交的跨章预取结果（预取/动画被用户打断时清理，避免污染后续翻页）。 */
+    fun cancelPendingTurn() {
+        pendingTurnTarget = null
     }
 
     /** 提交跨章预取结果；若期间阅读位置已变化则返回 false，由调用方走常规切页。 */
@@ -567,36 +594,8 @@ class ReaderViewModel(
         _pageIndex.value = pending.pageIndex
         saveProgress(markRead = true)
         preloadNext(pending.chapterIndex)
-        if (pending.needsFullTypeset) {
-            val index = pending.chapterIndex
-            launchChapterLoad { relayoutFullChapter(index) }
-        }
         viewModelScope.launch(Dispatchers.IO) { touchRead() }
         return true
-    }
-
-    /** 补齐跨章向后预取省略的后续页，并以当前页偏移保持阅读位置不变。 */
-    private suspend fun relayoutFullChapter(index: Int) = withContext(Dispatchers.Default) {
-        val chapter = lruGet(index) ?: return@withContext
-        val lp = layoutParams
-        val rendered = doTypeset(
-            cps = chapter.cps,
-            baseOffset = chapter.charOffset,
-            fontSizeSp = lp.fontSize,
-            lineSpacingExtraSp = (lp.lineHeight / lp.fontSize - 1f) * 100f,
-            leftMarginDp = lp.leftMargin,
-            fontItem = currentFontItem,
-            availHeightDp = lp.availHeight,
-            bold = lp.bold,
-        )
-        if (rendered.isEmpty() || _chapterIndex.value != index) return@withContext
-        val anchor = _pages.value.getOrNull(_pageIndex.value)?.startCharOffset ?: 0L
-        _pages.value = rendered
-        var target = 0
-        for (i in rendered.indices) {
-            if (rendered[i].startCharOffset <= anchor) target = i
-        }
-        _pageIndex.value = target.coerceIn(0, rendered.lastIndex)
     }
 
     private data class PendingTurn(
@@ -606,7 +605,6 @@ class ReaderViewModel(
         val chapterIndex: Int,
         val pages: List<RenderedPage>,
         val pageIndex: Int,
-        val needsFullTypeset: Boolean = false,
     )
     private var pendingTurnTarget: PendingTurn? = null
 
@@ -647,49 +645,92 @@ class ReaderViewModel(
         return (absoluteOffset.toFloat() / totalChars.toFloat() * 100f).coerceIn(0f, 100f)
     }
 
-    /** 全书搜索关键词，结果写入 searchHits。 */
-    suspend fun search(keyword: String) = withContext(Dispatchers.IO) {
+    /** 取消正在进行的流式搜索，保留已收集的结果。 */
+    fun cancelSearch() {
+        searchJob?.cancel()
+        searchJob = null
+        _searchStatus.value = _searchStatus.value.copy(running = false)
+    }
+
+    /**
+     * 流式全书搜索：后台按批拉取并追加到 searchHits，软上限 2000 条，全书开头起搜。
+     * 新搜索、关闭搜索、点击结果跳转或 ViewModel 清除时自动取消旧任务。
+     */
+    fun search(keyword: String) {
+        cancelSearch()
         if (keyword.isBlank()) {
             _searchHits.value = emptyList()
-            return@withContext
+            _searchStatus.value = SearchStatus()
+            return
         }
-        try {
-            val raw = ReaderCore.nativeSearchBook(bookPath, keyword)
-            val json = JSONObject(raw)
-            if (json.has("error")) {
-                _error.value = json.getString("error")
-                _searchHits.value = emptyList()
-                return@withContext
-            }
-            val arr = json.optJSONArray("matches")
-            val hits = mutableListOf<SearchHit>()
-            if (arr != null) {
-                for (i in 0 until arr.length()) {
-                    val o = arr.getJSONObject(i)
-                    hits.add(
-                        SearchHit(
-                            chapterIndex = o.getInt("chapterIndex"),
-                            charOffset = o.optLong("charOffset"),
-                            percent = o.optDouble("percent").toFloat(),
-                            context = o.optString("context"),
-                            matchStart = o.optInt("matchStart"),
-                            matchLen = o.optInt("matchLen"),
-                        )
-                    )
-                }
-            }
-            _searchHits.value = hits
-        } catch (e: Exception) {
-            _error.value = e.message ?: "搜索失败"
+        searchJob = viewModelScope.launch(Dispatchers.IO) {
             _searchHits.value = emptyList()
+            _searchStatus.value = SearchStatus(running = true, hasSearched = true)
+            val collected = mutableListOf<SearchHit>()
+            var cursorChapter = 0
+            var cursorOffset = 0L
+            var scanned = 0f
+            try {
+                while (isActive) {
+                    val raw = ReaderCore.nativeSearchBookPage(
+                        bookPath, keyword, cursorChapter, cursorOffset, SEARCH_BATCH_SIZE)
+                    val json = JSONObject(raw)
+                    if (json.has("error")) {
+                        _error.value = json.getString("error")
+                        break
+                    }
+                    val arr = json.optJSONArray("matches")
+                    if (arr != null) {
+                        for (i in 0 until arr.length()) {
+                            val o = arr.getJSONObject(i)
+                            collected.add(
+                                SearchHit(
+                                    chapterIndex = o.getInt("chapterIndex"),
+                                    charOffset = o.optLong("charOffset"),
+                                    percent = o.optDouble("percent").toFloat(),
+                                    context = o.optString("context"),
+                                    matchStart = o.optInt("matchStart"),
+                                    matchLen = o.optInt("matchLen"),
+                                )
+                            )
+                        }
+                    }
+                    _searchHits.value = collected.toList()
+                    scanned = json.optDouble("scannedPercent", 100.0).toFloat().coerceIn(0f, 100f)
+                    val hasMore = json.optBoolean("hasMore", false)
+                    val capped = collected.size >= SEARCH_MAX_HITS
+                    if (!hasMore || capped) {
+                        _searchStatus.value = SearchStatus(
+                            running = false,
+                            scannedPercent = if (capped) scanned else 100f,
+                            capped = capped,
+                            hasSearched = true,
+                        )
+                        break
+                    }
+                    cursorChapter = json.optInt("nextChapter", 0)
+                    cursorOffset = json.optLong("nextCharOffset", 0L)
+                    _searchStatus.value = SearchStatus(
+                        running = true, scannedPercent = scanned, hasSearched = true)
+                    ensureActive()
+                }
+            } catch (e: CancellationException) {
+                _searchStatus.value = _searchStatus.value.copy(running = false)
+                throw e
+            } catch (e: Exception) {
+                _error.value = e.message ?: "搜索失败"
+                _searchStatus.value = SearchStatus(hasSearched = true)
+            }
         }
     }
 
-    /** 从搜索结果跳转：加载对应章节并定位到命中偏移所在页。 */
+    /** 从搜索结果跳转：取消后台搜索、加载对应章节并定位到命中偏移所在页。 */
     fun jumpToHit(hit: SearchHit) {
+        cancelSearch()
         flushProgress()
         launchChapterLoad { loadChapter(hit.chapterIndex, hit.charOffset); touchRead() }
     }
+
 
     /** 仅标记已读时间：真翻页/章节跳转/搜索跳转才调用；打开书、改设置排版不算。 */
     private suspend fun touchRead() = withContext(Dispatchers.IO) { db.bookDao().touch(book.id) }
@@ -731,6 +772,7 @@ class ReaderViewModel(
     override fun onCleared() {
         ReaderCacheManager.unregister(this)
         chapterLoadJob?.cancel()
+        searchJob?.cancel()
         // ViewModel 清除时 viewModelScope 已取消，用 NonCancellable 独立协程保证最后进度落盘。
         val entity = pendingProgress
         val touch = pendingTouch
@@ -756,6 +798,9 @@ class ReaderViewModel(
         private const val PROGRESS_SAVE_INTERVAL_MS = 60_000L
         /** 正文最大行宽 dp：默认 20sp 下约 18 字/行，宽屏（如 Pura X View 440dp）正文居中不拉长。 */
         private const val MAX_CONTENT_WIDTH_DP = 360f
+        /** 流式搜索每批条数与软上限，兼顾覆盖全书与内存安全。 */
+        private const val SEARCH_BATCH_SIZE = 100
+        private const val SEARCH_MAX_HITS = 2000
     }
 
     class Factory(

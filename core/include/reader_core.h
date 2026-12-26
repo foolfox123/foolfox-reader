@@ -2,6 +2,7 @@
 
 #include "reader_export.h"
 
+#include <stddef.h>
 #include <stdint.h>
 
 // ============================================================
@@ -42,13 +43,24 @@ READER_API int reader_chapter_cps(const char* path, int index, int32_t* out, int
 //   {"pages":[{"lines":[{"text":"...","x":16.0,"y":24.0,"charOffset":0}, ...],"images":[]}, ...]}
 READER_API const char* reader_paginate(const char* chapterJson, const char* configJson);
 
-// 全书搜索关键词，返回匹配列表 JSON（最多 200 条）。
+// 全书搜索关键词，返回匹配列表 JSON（兼容包装，等价于从第 0 章 0 偏移起取 200 条）。
 // keyword 为 UTF-8 关键词；在码点层面匹配，支持中文。
 // 输出示例：
 //   {"matches":[{"chapterIndex":0,"charOffset":123,"percent":1.88,
-//     "context":"前文关键词后文","matchStart":8,"matchLen":2}, ...]}
+//     "context":"前文关键词后文","matchStart":8,"matchLen":2}, ...], "total":1,
+//     "hasMore":false, "nextChapter":0, "nextCharOffset":125, "scannedPercent":100.0}
 // 其中 charOffset 为全书码点偏移（用于定位锚点），matchStart/matchLen 为关键词在 context 中的码点范围（供 UI 高亮）。
 READER_API const char* reader_search_book(const char* path, const char* keyword);
+
+// 游标式分批全书搜索：从 startChapter 章的章内码点偏移 startCharOffset 起，
+// 最多返回 maxMatches 条，并把续扫游标与扫描进度一并返回。
+// 输出在 reader_search_book 的 matches/total 基础上增加：
+//   hasMore（是否可能还有后续命中）、nextChapter、nextCharOffset（章内码点偏移）、
+//   scannedPercent（游标位置占全书比例 0~100）。
+// 分批调用时把上一批的 nextChapter/nextCharOffset 原样传回，直到 hasMore 为 false。
+READER_API const char* reader_search_book_page(
+    const char* path, const char* keyword,
+    int startChapter, size_t startCharOffset, int maxMatches);
 
 // 释放解析器缓存（内存紧张时由上层调用），不影响已返回的字符串。
 READER_API void reader_release_cache(void);

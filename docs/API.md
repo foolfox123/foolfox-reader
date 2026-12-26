@@ -13,7 +13,8 @@
 | `reader_parse_book(path)` | 全书解析、章节列表、总字数 | 是（打开书） |
 | `reader_chapter_cps(path, index, out, capacity)` | 章节码点直传 | **是（阅读页主路径）** |
 | `reader_chapter_text(path, index)` | 章节 UTF-8 正文 JSON | 否（CLI/调试） |
-| `reader_search_book(path, keyword)` | 全书搜索 | 是（搜索面板） |
+| `reader_search_book_page(path, keyword, startChapter, startCharOffset, maxMatches)` | 游标式分批全书搜索 | **是（搜索面板主路径）** |
+| `reader_search_book(path, keyword)` | 全书搜索（兼容包装，等价于从第 0 章 0 偏移取 200 条） | 否（CLI/兼容） |
 | `reader_release_cache()` | 释放解析器缓存 | 是（低内存） |
 | `reader_free(ptr)` | 释放返回字符串 | 是 |
 | `reader_paginate(chapterJson, configJson)` | 估算式分页（旧实现） | 否（移动端由 Kotlin `Typesetter` 逐字实测排版） |
@@ -83,9 +84,9 @@ Android JNI 的 `nativeChapterCodePoints` 将「缓冲不足」转码为 `-n`，
 
 失败返回 `{"error":"..."}`。
 
-## `reader_search_book(path, keyword)`
+## `reader_search_book_page(path, keyword, startChapter, startCharOffset, maxMatches)`
 
-全书搜索关键词，最多 200 条，在码点层面匹配，支持中文。上下文窗口为关键词前 12 / 后 24 码点，连续空白压成单空格并重新计算 `matchStart`。
+游标式分批全书搜索，在码点层面匹配，支持中文。从 `startChapter` 章的章内码点偏移 `startCharOffset` 起，最多返回 `maxMatches` 条；把返回的 `nextChapter` / `nextCharOffset` 原样传回即可续扫，直到 `hasMore` 为 `false`。游标从上批命中的 `pos + needle.size()` 继续，不重不漏；复用解析器缓存，多批调用不重复解析。上下文窗口为关键词前 12 / 后 24 码点，连续空白压成单空格并重新计算 `matchStart`。
 
 ```json
 {
@@ -99,14 +100,25 @@ Android JNI 的 `nativeChapterCodePoints` 将「缓冲不足」转码为 `-n`，
       "matchLen": 2
     }
   ],
-  "total": 1
+  "total": 1,
+  "hasMore": true,
+  "nextChapter": 0,
+  "nextCharOffset": 125,
+  "scannedPercent": 1.92
 }
 ```
 
 - `chapterIndex` / `charOffset`：命中位置锚点（章节索引 + 全书码点偏移），供阅读页跳转定位
 - `percent`：命中点在全书中的百分比（`charOffset / totalChars * 100`）
 - `context`：压缩后的上下文
-- `matchStart` / `matchLen`：关键词在 `context` 中的码点范围，供 UI 高亮
+- `matchStart` / `matchLen`：关键词在 `context` 中的码点范围，供 UI 高亮（`CharSequence` 需按码点与 UTF-16 下标换算）
+- `hasMore`：是否可能还有后续命中
+- `nextChapter` / `nextCharOffset`：下批扫描游标（章内码点偏移）
+- `scannedPercent`：游标位置占全书比例（0~100），供进度显示
+
+`reader_search_book(path, keyword)` 保留为兼容包装，等价于 `reader_search_book_page(path, keyword, 0, 0, 200)`。
+
+Android 侧 `nativeSearchBookPage` 直接对应本接口；`ReaderViewModel` 以每批 100 条后台循环追加、软上限 2000 条，点击跳转 / 关闭搜索 / 切书时取消任务。
 - 无匹配时 `matches` 为空数组、`total` 为 0；失败返回 `{"error":"..."}`
 
 ## `reader_release_cache()`
@@ -132,9 +144,9 @@ Android JNI 的 `nativeChapterCodePoints` 将「缓冲不足」转码为 `-n`，
 }
 ```
 
-输出 `{"pageCount":1,"pages":[{"startCharOffset":0,"endCharOffset":120,"lines":[{"text":"第一行文本","x":16.0,"y":24.0,"charOffset":0}],"images":[]}]}`。
+输出 `{"pageCount":1,"pages":[{"startCharOffset":0,"endCharOffset":120,"lines":[{"text":"第一行文本","x":16.0,"y":24.0,"charOffset":0}]}]}`。
 
-> 移动端实际排版见 `android/app/src/main/java/com/foolfox/reader/ui/reader/Typesetter.kt`：基于真实字体 `Paint.measureText` 逐字实测断行，带标点避头尾、字宽 LRU（4096）、`stopAfterOffset` 提前终止。鸿蒙端按同一算法在 ArkTS 中实现。
+> 移动端实际排版见 `android/app/src/main/java/com/foolfox/reader/ui/reader/Typesetter.kt`：基于真实字体 `Paint.measureText` 逐字实测断行，带标点避头尾、字宽 LRU（4096）；每章首行以 `titleScale = 1.2` 加大并绘制下划线（顶格、不两端对齐），跳转面板预览用 `stopAfterOffset` 提前终止，跨章翻页一次排完整章。鸿蒙端按同一算法在 ArkTS 中实现。
 
 ## C++ 内部接口（绑定层可见）
 
