@@ -30,10 +30,14 @@ fun AppNavigation() {
     // 当前书架仅内存保存：进入默认 books1，验证通过后切到 books2，重启应用回到 books1。
     var currentShelf by remember { mutableStateOf(BookRepository.SHELF_BOOKS1) }
 
-    // 章节解析修复后，按绝对字符偏移把旧进度/书签映射到新章节索引（只执行一次）。
+    // 章节解析规则修复后，按绝对字符偏移把旧进度映射到新章节索引（各只执行一次）。
     val context = LocalContext.current
     LaunchedEffect(Unit) {
-        withContext(Dispatchers.IO) { BookRepository(context).migrateProgressChapters() }
+        val repo = BookRepository(context)
+        withContext(Dispatchers.IO) {
+            repo.migrateProgressChapters()
+            repo.migrateTxtBlankTitleProgress()
+        }
     }
 
     // —— 阅读统计：双状态驱动 ——

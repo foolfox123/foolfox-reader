@@ -278,7 +278,11 @@ class ReaderViewModel(
             bold = bold,
             titleScale = Typesetter.TITLE_SCALE,
         )
-        return Typesetter.paginate(cps, baseOffset, cfg, stopAfterOffset)
+        // TXT：只有目录中的真章首偏移才顶格；降级为空章标题的行按普通正文缩进 2 字。
+        // EPUB 保留原有按文本长相顶格的规则。
+        val titleOffsets = if (bookPath.endsWith(".epub", ignoreCase = true)) null
+        else _chapters.value.asSequence().map { it.charOffset }.toSet()
+        return Typesetter.paginate(cps, baseOffset, cfg, stopAfterOffset, titleOffsets)
     }
 
     init {
@@ -300,7 +304,8 @@ class ReaderViewModel(
                 if (it.next() != keep) it.remove()
             }
         }
-        // 同时释放 C++ 层解析器缓存，避免低内存时双份全书 UTF-32 常驻
+        // 同时释放 C++ 层解析器缓存与相邻章预排页，避免低内存时双份全书 UTF-32 常驻
+        clearAdjacentCache()
         ReaderCore.nativeReleaseCache()
     }
 
@@ -308,9 +313,9 @@ class ReaderViewModel(
     private fun fileSignature(): String {
         val f = java.io.File(bookPath)
         if (!f.exists()) return "missing"
-        // TXT 解析规则未变，保持 v2 签名让老书继续命中缓存、免重解析；
-        // EPUB 升 v3 触发真标题与封面页重解析。
-        val prefix = if (bookPath.endsWith(".epub", ignoreCase = true)) "v3" else "v2"
+        // TXT 升 v3：空标题降级取代旧 <100 码点目录去重，触发旧目录缓存重解析；
+        // EPUB 同为 v3（真标题与封面页重解析）。
+        val prefix = "v3"
         return "$prefix:${f.length()}:${f.lastModified()}"
     }
 
@@ -395,9 +400,17 @@ class ReaderViewModel(
                 migrateEpubCoverProgressIfNeeded(savedSig, list)
             }
 
-            // 恢复上次进度
+            // 恢复上次进度：按绝对 charOffset 兜底重定位章节，防止章节规则变化后索引错位
             val saved = progressDao.forBook(book.id)
-            val targetChapter = saved?.chapterIndex?.coerceIn(0, (list.size - 1).coerceAtLeast(0)) ?: 0
+            val targetChapter = if (saved != null && saved.charOffset > 0) {
+                var idx = 0
+                for (i in list.indices) {
+                    if (list[i].charOffset <= saved.charOffset) idx = i
+                }
+                idx
+            } else {
+                saved?.chapterIndex?.coerceIn(0, (list.size - 1).coerceAtLeast(0)) ?: 0
+            }
             _chapterIndex.value = targetChapter
             loadChapter(targetChapter, saved?.charOffset ?: 0L)
         } catch (e: Exception) {
@@ -486,6 +499,7 @@ class ReaderViewModel(
         }
         _pageIndex.value = target.coerceIn(0, (rendered.size - 1).coerceAtLeast(0))
         saveProgress()
+        preloadAdjacent(index)
     }
 
     fun nextPage() {
@@ -528,6 +542,8 @@ class ReaderViewModel(
      * 返回目标页供 ReaderScreen 离屏渲染；动画结束后调用 [commitTurnTarget] 一次性提交。
      */
     suspend fun prepareTurnTarget(dir: Int): RenderedPage? = withContext(Dispatchers.Default) {
+        // 预排缓存命中时零等待（点击与拖动共用同一路径）
+        resolveAdjacentTurn(dir)?.let { return@withContext it }
         val fromChapter = _chapterIndex.value
         val fromPage = _pageIndex.value
         val pages = _pages.value
@@ -553,6 +569,10 @@ class ReaderViewModel(
             bold = lp.bold,
         )
         if (rendered.isEmpty()) return@withContext null
+        val sig = currentTypesetSignature()
+        synchronized(adjacentLock) {
+            if (adjacentSignature == sig) adjacentPages[targetChapter] = rendered
+        }
         if (_chapterIndex.value != fromChapter || _pageIndex.value != fromPage) return@withContext null
         val targetPageIndex = if (dir > 0) 0 else rendered.lastIndex
         pendingTurnTarget = PendingTurn(
@@ -587,13 +607,19 @@ class ReaderViewModel(
         ) {
             return false
         }
+        return commitTurnPages(pending.chapterIndex, pending.pageIndex, pending.pages)
+    }
+
+    /** 跨章翻页原子提交：点击与拖动共用，提交后滚动预排新当前章的前后相邻章。 */
+    private fun commitTurnPages(chapterIndex: Int, pageIndex: Int, pages: List<RenderedPage>): Boolean {
         chapterLoadJob?.cancel()
         flushProgress()
-        _pages.value = pending.pages
-        _chapterIndex.value = pending.chapterIndex
-        _pageIndex.value = pending.pageIndex
+        _pages.value = pages
+        _chapterIndex.value = chapterIndex
+        _pageIndex.value = pageIndex
         saveProgress(markRead = true)
-        preloadNext(pending.chapterIndex)
+        preloadNext(chapterIndex)
+        preloadAdjacent(chapterIndex)
         viewModelScope.launch(Dispatchers.IO) { touchRead() }
         return true
     }
@@ -607,6 +633,112 @@ class ReaderViewModel(
         val pageIndex: Int,
     )
     private var pendingTurnTarget: PendingTurn? = null
+
+    // —— 相邻章预排版缓存：让跨章点击/拖动与章内翻页零等待同构 ——
+    private data class TypesetSignature(
+        val fontSize: Float,
+        val lineHeight: Float,
+        val leftMargin: Float,
+        val availHeight: Float,
+        val bold: Boolean,
+        val fontName: String,
+        val screenWidth: Float,
+        val density: Float,
+        val fontScale: Float,
+    )
+
+    private val adjacentLock = Any()
+    private val adjacentPages = object : LinkedHashMap<Int, List<RenderedPage>>(4, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<RenderedPage>>?): Boolean = size > 3
+    }
+    private val adjacentInFlight = HashSet<Int>()
+    private var adjacentSignature: TypesetSignature? = null
+
+    private fun currentTypesetSignature(): TypesetSignature = TypesetSignature(
+        fontSize = layoutParams.fontSize,
+        lineHeight = layoutParams.lineHeight,
+        leftMargin = layoutParams.leftMargin,
+        availHeight = layoutParams.availHeight,
+        bold = layoutParams.bold,
+        fontName = currentFontItem.displayName,
+        screenWidth = screenWidthDp,
+        density = metrics.density,
+        fontScale = fontScale,
+    )
+
+    /** 返回 true 表示签名未变、缓存可复用；参数变化时清空旧预排页并返回 false。 */
+    private fun checkAdjacentSignature(sig: TypesetSignature): Boolean {
+        if (adjacentSignature == sig) return true
+        adjacentSignature = sig
+        adjacentPages.clear()
+        adjacentInFlight.clear()
+        return false
+    }
+
+    /** 当前章排版完成后，后台预排前后相邻章完整页列表；排版参数变化时自动失效。 */
+    private fun preloadAdjacent(center: Int) {
+        val sig = currentTypesetSignature()
+        for (idx in listOf(center - 1, center + 1)) {
+            if (idx !in _chapters.value.indices) continue
+            val shouldLaunch = synchronized(adjacentLock) {
+                checkAdjacentSignature(sig)
+                !adjacentPages.containsKey(idx) && adjacentInFlight.add(idx)
+            }
+            if (!shouldLaunch) continue
+            viewModelScope.launch(Dispatchers.Default) {
+                try {
+                    val chapter = withContext(Dispatchers.IO) { readChapter(idx) } ?: return@launch
+                    if (currentTypesetSignature() != sig) return@launch
+                    val rendered = doTypeset(
+                        cps = chapter.cps,
+                        baseOffset = chapter.charOffset,
+                        fontSizeSp = sig.fontSize,
+                        lineSpacingExtraSp = (sig.lineHeight / sig.fontSize - 1f) * 100f,
+                        leftMarginDp = sig.leftMargin,
+                        fontItem = currentFontItem,
+                        availHeightDp = sig.availHeight,
+                        bold = sig.bold,
+                    )
+                    if (rendered.isNotEmpty()) {
+                        synchronized(adjacentLock) {
+                            if (adjacentSignature == sig) adjacentPages[idx] = rendered
+                        }
+                    }
+                } finally {
+                    synchronized(adjacentLock) { adjacentInFlight.remove(idx) }
+                }
+            }
+        }
+    }
+
+    /** 同步尝试从相邻章预排缓存取跨章目标页，并锁定为待提交目标（供零等待点击/拖动）。 */
+    fun resolveAdjacentTurn(dir: Int): RenderedPage? {
+        val fromChapter = _chapterIndex.value
+        val targetChapter = fromChapter + dir
+        val sig = currentTypesetSignature()
+        val rendered = synchronized(adjacentLock) {
+            if (checkAdjacentSignature(sig)) adjacentPages[targetChapter] else null
+        } ?: return null
+        val targetPageIndex = if (dir > 0) 0 else rendered.lastIndex
+        pendingTurnTarget = PendingTurn(
+            fromChapter = fromChapter,
+            fromPage = _pageIndex.value,
+            dir = dir,
+            chapterIndex = targetChapter,
+            pages = rendered,
+            pageIndex = targetPageIndex,
+        )
+        return rendered[targetPageIndex]
+    }
+
+    /** 清空相邻章预排缓存（切书、低内存或 ViewModel 销毁时调用）。 */
+    fun clearAdjacentCache() {
+        synchronized(adjacentLock) {
+            adjacentPages.clear()
+            adjacentInFlight.clear()
+            adjacentSignature = null
+        }
+    }
 
     /**
      * 跳转面板预览：用指定章节正文和当前排版参数（字号/行距/边距/字体）排出首页，
@@ -770,6 +902,7 @@ class ReaderViewModel(
     private var pendingTouch: Boolean = false
 
     override fun onCleared() {
+        clearAdjacentCache()
         ReaderCacheManager.unregister(this)
         chapterLoadJob?.cancel()
         searchJob?.cancel()
