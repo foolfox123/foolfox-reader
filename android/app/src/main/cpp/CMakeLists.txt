@@ -19,9 +19,7 @@ add_library(reader-jni SHARED
     ${CORE_DIR}/src/zip_reader.cpp
     ${CORE_DIR}/src/xml_util.cpp
     ${CORE_DIR}/src/epub_parser.cpp
-    ${CORE_DIR}/src/typesetter.cpp
     ${CORE_DIR}/src/json_builder.cpp
-    ${CORE_DIR}/src/json_parser.cpp
 
     ${CORE_DIR}/third_party/miniz-3.1.2/miniz.c
     ${CORE_DIR}/third_party/pugixml-1.16/src/pugixml.cpp

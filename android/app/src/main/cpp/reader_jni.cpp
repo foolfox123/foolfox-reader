@@ -141,14 +141,6 @@ Java_com_foolfox_reader_nativebridge_ReaderCore_nativeChapterCodePoints(
 }
 
 JNIEXPORT jstring JNICALL
-Java_com_foolfox_reader_nativebridge_ReaderCore_nativeSearchBook(
-        JNIEnv* env, jclass, jstring path, jstring keyword) {
-    const std::string p = jstringToUtf8(env, path);
-    const std::string kw = jstringToUtf8(env, keyword);
-    return cResultToJstring(env, reader_search_book(p.c_str(), kw.c_str()));
-}
-
-JNIEXPORT jstring JNICALL
 Java_com_foolfox_reader_nativebridge_ReaderCore_nativeSearchBookPage(
         JNIEnv* env, jclass, jstring path, jstring keyword,
         jint startChapter, jlong startCharOffset, jint maxMatches) {

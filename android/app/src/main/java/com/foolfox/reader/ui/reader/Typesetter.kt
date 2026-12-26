@@ -14,9 +14,14 @@ import android.graphics.Typeface
  * 与 Anyview 的 Canvas.translate(leftPadding, topPadding) 思路一致。
  */
 
-/** 一页的一行：只存行首坐标与对齐字距，不保存逐字对象，避免整章排版时产生大量小对象。 */
+/**
+ * 一页的一行：共享整章源码点数组 + 行起止下标，不再为每行复制字符串或码点数组。
+ * 源 cps 由本章所有 PageLine 与 LineDrawMetrics 共同持有，生命周期与页列表一致。
+ */
 data class PageLine(
-    val text: String,
+    val cps: IntArray,
+    val start: Int,             // 行首在 cps 中的下标（含）
+    val end: Int,               // 行尾在 cps 中的下标（不含）
     val x: Float,               // 行首 x（含段首缩进，px）
     val gap: Float,             // 两端对齐均摊到每个字间距的补偿（px）
     val y: Float,               // 基线 y（相对正文区顶部，px）
@@ -24,7 +29,13 @@ data class PageLine(
     val endCharOffset: Long,    // 行尾（不含）的全局码点偏移
     val isParagraphEnd: Boolean,// 段末行：不参与两端对齐
     val isTitle: Boolean = false,// 每章首行：大字号 + 标题后留白，不做两端对齐
-)
+) {
+    // 段末整行 drawText 需要 String；按需生成并缓存，避免每次翻页重复构建。
+    private var cachedText: String? = null
+    val text: String get() = cachedText ?: buildString {
+        for (k in start until end) append(String(Character.toChars(cps[k])))
+    }.also { cachedText = it }
+}
 
 /** 一页渲染数据：排版产物与绘制共用同一套结构。 */
 data class RenderedPage(
@@ -33,8 +44,13 @@ data class RenderedPage(
     val endCharOffset: Long,
 )
 
-/** 一行绘制所需的字符与实测字宽。 */
-data class LineDrawMetrics(val chars: Array<String>, val widths: FloatArray)
+/** 一行绘制所需的源码点区间与逐字实测字宽（不保存逐字 String 数组）。 */
+data class LineDrawMetrics(
+    val cps: IntArray,
+    val start: Int,
+    val end: Int,
+    val widths: FloatArray,
+)
 
 /** 排版参数（单位已统一换算为 px）。 */
 data class TypesetConfig(
@@ -57,19 +73,36 @@ object Typesetter {
     /** 章标题后追加的留白，相对正文行高（替代原下划线，拉开标题与正文层次）。 */
     const val TITLE_AFTER_SPACING = 0.5f
 
-    /** 排版与绘制共享的字宽缓存：按字体/字号/加粗失效，LRU 上限控制内存。 */
+    /** 排版与绘制共享的字宽缓存：按字体/字号/加粗分桶 LRU，正文与标题互不驱逐。 */
     private data class WidthKey(val typeface: Typeface?, val textSizePx: Float, val bold: Boolean)
-    private val charWidthCache = object : LinkedHashMap<Int, Float>(4096, 0.75f, true) {
-        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean = size > 4096
+    private const val WIDTH_BUCKET_MAX = 2048
+    private const val WIDTH_BUCKET_COUNT = 4
+    private val widthBuckets = object : LinkedHashMap<WidthKey, LinkedHashMap<Int, Float>>(WIDTH_BUCKET_COUNT, 0.75f, true) {
+        override fun removeEldestEntry(
+            eldest: MutableMap.MutableEntry<WidthKey, LinkedHashMap<Int, Float>>?,
+        ): Boolean = size > WIDTH_BUCKET_COUNT
     }
-    private var widthCacheKey: WidthKey? = null
 
-    private fun charWidth(cp: Int, paint: Paint, key: WidthKey): Float = synchronized(charWidthCache) {
-        if (widthCacheKey != key) {
-            charWidthCache.clear()
-            widthCacheKey = key
-        }
-        charWidthCache[cp] ?: paint.measureText(String(Character.toChars(cp))).also { charWidthCache[cp] = it }
+    private fun newBucket() = object : LinkedHashMap<Int, Float>(WIDTH_BUCKET_MAX, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, Float>?): Boolean =
+            size > WIDTH_BUCKET_MAX
+    }
+
+    /** 单字符 String 缓存池：逐字绘制时每码点最多常驻一个 String，消除翻页临时对象。 */
+    private const val CHAR_STRING_CACHE_MAX = 8192
+    private val charStrings = object : LinkedHashMap<Int, String>(4096, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, String>?): Boolean =
+            size > CHAR_STRING_CACHE_MAX
+    }
+
+    /** 取单码点对应的 String（正确处理增补平面字符如 emoji）。 */
+    fun charString(cp: Int): String = synchronized(charStrings) {
+        charStrings[cp] ?: String(Character.toChars(cp)).also { charStrings[cp] = it }
+    }
+
+    private fun charWidth(cp: Int, paint: Paint, key: WidthKey): Float = synchronized(widthBuckets) {
+        val bucket = widthBuckets[key] ?: newBucket().also { widthBuckets[key] = it }
+        bucket[cp] ?: paint.measureText(charString(cp)).also { bucket[cp] = it }
     }
 
     fun computeLineDrawMetrics(
@@ -82,10 +115,9 @@ object Typesetter {
         return lines.map { line ->
             val p = if (line.isTitle && titlePaint != null) titlePaint else paint
             val k = if (line.isTitle && titleKey != null) titleKey else key
-            val cps = line.text.codePoints().toArray()
-            val chars = Array(cps.size) { String(Character.toChars(cps[it])) }
-            val widths = FloatArray(cps.size) { i -> charWidth(cps[i], p, k) }
-            LineDrawMetrics(chars, widths)
+            val len = line.end - line.start
+            val widths = FloatArray(len) { i -> charWidth(line.cps[line.start + i], p, k) }
+            LineDrawMetrics(line.cps, line.start, line.end, widths)
         }
     }
 
@@ -276,9 +308,6 @@ object Typesetter {
                 val lineEnd = pos
 
                 val isParaEnd = lineEnd >= para.end
-                val lineText = buildString {
-                    for (k in lineStart until lineEnd) append(String(Character.toChars(cps[k])))
-                }
                 val startX = if (lineStart == para.start) paraIndent else 0f
                 // 只累加实测字宽，不创建逐字对象；绘制时按同样的字宽与字距还原坐标
                 var naturalW = 0f
@@ -310,7 +339,9 @@ object Typesetter {
 
                 pageLines.add(
                     PageLine(
-                        text = lineText,
+                        cps = cps,
+                        start = lineStart,
+                        end = lineEnd,
                         x = startX,
                         gap = gap,
                         y = y,

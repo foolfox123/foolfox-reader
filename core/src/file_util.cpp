@@ -11,12 +11,21 @@
 namespace reader {
 
 std::vector<uint8_t> readFileBytes(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
+    std::ifstream in(path, std::ios::binary | std::ios::ate);
     if (!in) {
         return {};
     }
-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(in)),
-                                std::istreambuf_iterator<char>());
+    const std::streamoff size = in.tellg();
+    if (size < 0) {
+        return {};
+    }
+    std::vector<uint8_t> out(static_cast<size_t>(size));
+    in.seekg(0, std::ios::beg);
+    if (!in.read(reinterpret_cast<char*>(out.data()), size)) {
+        // 文件在读取期间被截断时按实际读取长度收尾
+        out.resize(static_cast<size_t>(in.gcount()));
+    }
+    return out;
 }
 
 std::string pathExtension(const std::string& path) {

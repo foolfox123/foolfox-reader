@@ -173,10 +173,54 @@ std::u32string decodeDoubleByte(const uint8_t* data, size_t len, Encoding enc) {
     return out;
 }
 
+// GBK/BIG5 判别：用 lead/trail 两态变量步长扫描，并收集三个强特征：
+//   1. GBK 专属 lead(0x81..0xA0) 或 trail(0x80..0xA0) -> GBK（BIG5 无此区间）
+//   2. 只在 BIG5 表命中、不在 GBK 表命中的字节对 -> BIG5
+//   3. BIG5 大量使用 trail(0x40..0x7E)；GBK 常用字 trail 多在 0xA1..0xFE -> BIG5
+// 仅在 UTF-8 与 UTF-16 均未命中时调用，避免常见 UTF-8 文件做无谓的双表查表。
+Encoding detectDoubleByteEncoding(const uint8_t* data, size_t len) {
+    bool expectTrail = false;
+    uint8_t lead = 0;
+    bool hasGbkOnly = false;
+    size_t big5Pairs = 0;
+    size_t big5Only = 0;
+    size_t big5TrailLow = 0;  // lead>=0xA1 且 trail 在 0x40..0x7E
+
+    for (size_t i = 0; i < len; ++i) {
+        const uint8_t c = data[i];
+        if (expectTrail) {
+            expectTrail = false;
+            if (c >= 0x80 && c <= 0xA0) {
+                hasGbkOnly = true;  // BIG5 无此 trail 区间
+            }
+            const uint32_t gbkCp = lookupGbk(lead, c);
+            const uint32_t big5Cp = lookupBig5(lead, c);
+            if (big5Cp != 0) {
+                ++big5Pairs;
+                if (gbkCp == 0) ++big5Only;
+            }
+            if (lead >= 0xA1 && c >= 0x40 && c <= 0x7E) ++big5TrailLow;
+        } else if (c >= 0x81 && c <= 0xA0) {
+            hasGbkOnly = true;  // BIG5 无此 lead 区间
+        } else if (c >= 0x80) {
+            lead = c;
+            expectTrail = true;
+        }
+    }
+
+    if (hasGbkOnly) return Encoding::GBK;
+    if (big5Only > 0) return Encoding::BIG5;
+    if (big5Pairs > 0 && big5TrailLow > 0 &&
+        static_cast<double>(big5TrailLow) / big5Pairs >= 0.15) {
+        return Encoding::BIG5;
+    }
+    return Encoding::GBK;
+}
+
 }  // namespace
 
-// 单遍扫描同时完成三项检测：UTF-8 严格校验、UTF-16 零字节偏置、GBK/BIG5 特征。
-// 判定优先级与旧的多遍实现完全一致：BOM > UTF-8 > UTF-16 无 BOM > GBK/BIG5。
+// 判定优先级：BOM > UTF-8 > UTF-16 无 BOM > GBK/BIG5。
+// 第一遍只做轻量 UTF-8 状态机 + UTF-16 零字节统计；双字节查表仅在需要时跑第二遍。
 Encoding detectEncoding(const uint8_t* data, size_t len) {
     if (data == nullptr || len == 0) {
         return Encoding::UTF8;
@@ -203,20 +247,8 @@ Encoding detectEncoding(const uint8_t* data, size_t len) {
     uint8_t utf8Min = 0x80;
     uint8_t utf8Max = 0xBF;
 
-    // GBK/BIG5 判别：用 lead/trail 两态复现原变量步长扫描，并收集三个强特征：
-    //   1. GBK 专属 lead(0x81..0xA0) 或 trail(0x80..0xA0) -> GBK（BIG5 无此区间）
-    //   2. 只在 BIG5 表命中、不在 GBK 表命中的字节对 -> BIG5
-    //   3. BIG5 大量使用 trail(0x40..0x7E)；GBK 常用字 trail 多在 0xA1..0xFE -> BIG5
-    bool expectTrail = false;
-    uint8_t lead = 0;
-    bool hasGbkOnly = false;
-    size_t big5Pairs = 0;
-    size_t big5Only = 0;
-    size_t big5TrailLow = 0;  // lead>=0xA1 且 trail 在 0x40..0x7E
-
     for (size_t i = 0; i < len; ++i) {
         const uint8_t c = data[i];
-
         if (utf8Valid) {
             if (utf8Need > 0) {
                 if (c < utf8Min || c > utf8Max) {
@@ -239,29 +271,9 @@ Encoding detectEncoding(const uint8_t* data, size_t len) {
                 utf8Valid = false;
             }
         }
-
         if (checkUtf16 && c == 0) {
             if ((i & 1u) == 0) ++evenZero;
             else ++oddZero;
-        }
-
-        if (expectTrail) {
-            expectTrail = false;
-            if (c >= 0x80 && c <= 0xA0) {
-                hasGbkOnly = true;  // BIG5 无此 trail 区间
-            }
-            const uint32_t gbkCp = lookupGbk(lead, c);
-            const uint32_t big5Cp = lookupBig5(lead, c);
-            if (big5Cp != 0) {
-                ++big5Pairs;
-                if (gbkCp == 0) ++big5Only;
-            }
-            if (lead >= 0xA1 && c >= 0x40 && c <= 0x7E) ++big5TrailLow;
-        } else if (c >= 0x81 && c <= 0xA0) {
-            hasGbkOnly = true;  // BIG5 无此 lead 区间
-        } else if (c >= 0x80) {
-            lead = c;
-            expectTrail = true;
         }
     }
 
@@ -283,14 +295,8 @@ Encoding detectEncoding(const uint8_t* data, size_t len) {
         }
     }
 
-    // 4. GBK / BIG5
-    if (hasGbkOnly) return Encoding::GBK;
-    if (big5Only > 0) return Encoding::BIG5;
-    if (big5Pairs > 0 && big5TrailLow > 0 &&
-        static_cast<double>(big5TrailLow) / big5Pairs >= 0.15) {
-        return Encoding::BIG5;
-    }
-    return Encoding::GBK;
+    // 4. GBK / BIG5（仅在前三级均未命中时查表）
+    return detectDoubleByteEncoding(data, len);
 }
 
 std::u32string decodeBytes(const uint8_t* data, size_t len, Encoding enc) {
@@ -350,7 +356,7 @@ std::u32string utf8ToU32(const std::string& text) {
     return decodeBytes(p, text.size(), Encoding::UTF8);
 }
 
-std::string u32ToUtf8(const std::u32string& text) {
+std::string u32ToUtf8(std::u32string_view text) {
     std::string out;
     out.reserve(text.size() * 3);
     for (char32_t cp : text) {

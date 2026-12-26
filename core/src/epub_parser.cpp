@@ -247,12 +247,11 @@ const std::vector<Chapter>& EpubParser::chapters() const {
     return chapters_;
 }
 
-const std::u32string& EpubParser::chapterText(size_t index) {
-    static const std::u32string empty;
+std::u32string_view EpubParser::chapterView(size_t index) {
     if (index >= chapterTexts_.size()) {
-        return empty;
+        return {};
     }
-    return chapterTexts_[index];
+    return std::u32string_view(chapterTexts_[index]);
 }
 
 size_t EpubParser::chapterLength(size_t index) const {

@@ -281,8 +281,20 @@ class ReaderViewModel(
         // TXT：只有目录中的真章首偏移才顶格；降级为空章标题的行按普通正文缩进 2 字。
         // EPUB 保留原有按文本长相顶格的规则。
         val titleOffsets = if (bookPath.endsWith(".epub", ignoreCase = true)) null
-        else _chapters.value.asSequence().map { it.charOffset }.toSet()
+        else cachedTitleOffsets()
         return Typesetter.paginate(cps, baseOffset, cfg, stopAfterOffset, titleOffsets)
+    }
+
+    // 章节列表引用不变时复用真章首偏移集合，避免每次排版/滑块预览重建 HashSet
+    private var titleOffsetsSource: List<ChapterInfo>? = null
+    private var titleOffsetsCache: Set<Long> = emptySet()
+    private fun cachedTitleOffsets(): Set<Long> {
+        val chapters = _chapters.value
+        if (titleOffsetsSource !== chapters) {
+            titleOffsetsCache = chapters.asSequence().map { it.charOffset }.toSet()
+            titleOffsetsSource = chapters
+        }
+        return titleOffsetsCache
     }
 
     init {
@@ -411,6 +423,10 @@ class ReaderViewModel(
             } else {
                 saved?.chapterIndex?.coerceIn(0, (list.size - 1).coerceAtLeast(0)) ?: 0
             }
+            // 章节规则变化导致索引错位时即时按 charOffset 校正落盘，取代启动时全库迁移
+            if (saved != null && saved.chapterIndex != targetChapter) {
+                progressDao.save(saved.copy(chapterIndex = targetChapter))
+            }
             _chapterIndex.value = targetChapter
             loadChapter(targetChapter, saved?.charOffset ?: 0L)
         } catch (e: Exception) {
@@ -442,14 +458,7 @@ class ReaderViewModel(
         return chapter
     }
 
-    /** 后台预取下一章文本进 LRU（只缓存不排版），翻到章末时直接命中。 */
-    private fun preloadNext(index: Int) {
-        if (index + 1 !in _chapters.value.indices) return
-        if (lruContains(index + 1)) return
-        viewModelScope.launch(Dispatchers.IO) { readChapter(index + 1) }
-    }
-
-    /** 加载某章并排版。savedOffset 用于定位续读页。 */
+    /** 加载某章并排版。savedOffset 用于定位续读页；相邻章预热统一由 applyTypeset 的 preloadAdjacent 负责。 */
     suspend fun loadChapter(index: Int, savedOffset: Long = 0L) = withContext(Dispatchers.IO) {
         try {
             ensureActive()
@@ -460,8 +469,6 @@ class ReaderViewModel(
                 return@withContext
             }
             applyTypeset(index, chapter, savedOffset)
-            // 加载成功后预取下一章
-            preloadNext(index)
         } catch (e: CancellationException) {
             throw e // 切章取消旧任务，不能当作错误提示
         } catch (e: Exception) {
@@ -510,8 +517,8 @@ class ReaderViewModel(
         } else {
             val c = _chapterIndex.value
             if (c < _chapters.value.size - 1) {
-                flushProgress() // 切章前把上一章进度落盘
-                launchChapterLoad { loadChapter(c + 1); touchRead() }
+                flushProgress(markRead = true) // 切章前把上一章进度与已读时间一并落盘
+                launchChapterLoad { loadChapter(c + 1) }
             }
         }
     }
@@ -524,22 +531,22 @@ class ReaderViewModel(
         } else {
             val c = _chapterIndex.value
             if (c > 0) {
-                flushProgress() // 切章前把上一章进度落盘
-                launchChapterLoad { loadChapter(c - 1, Long.MAX_VALUE); touchRead() }
+                flushProgress(markRead = true) // 切章前把上一章进度与已读时间一并落盘
+                launchChapterLoad { loadChapter(c - 1, Long.MAX_VALUE) }
             }
         }
     }
 
     fun jumpToChapter(index: Int) {
         if (index in _chapters.value.indices) {
-            flushProgress() // 跳转前落盘
-            launchChapterLoad { loadChapter(index); touchRead() }
+            flushProgress(markRead = true) // 跳转前落盘并计入已读
+            launchChapterLoad { loadChapter(index) }
         }
     }
 
     /**
      * 跨章翻页动画的目标页预取：只读相邻章正文并排版，暂存结果而不立即切换当前显示状态。
-     * 返回目标页供 ReaderScreen 离屏渲染；动画结束后调用 [commitTurnTarget] 一次性提交。
+     * 返回目标页供 ReaderScreen 的两页 graphicsLayer 平移承载；动画结束后调用 [commitTurnTarget] 一次性提交。
      */
     suspend fun prepareTurnTarget(dir: Int): RenderedPage? = withContext(Dispatchers.Default) {
         // 预排缓存命中时零等待（点击与拖动共用同一路径）
@@ -618,9 +625,7 @@ class ReaderViewModel(
         _chapterIndex.value = chapterIndex
         _pageIndex.value = pageIndex
         saveProgress(markRead = true)
-        preloadNext(chapterIndex)
         preloadAdjacent(chapterIndex)
-        viewModelScope.launch(Dispatchers.IO) { touchRead() }
         return true
     }
 
@@ -711,6 +716,20 @@ class ReaderViewModel(
         }
     }
 
+    /** 回前台时若相邻章预排缓存已被低内存回收清空，重建当前章前后相邻章的预排页。 */
+    fun rebuildAdjacentIfNeeded() {
+        val center = _chapterIndex.value
+        if (center !in _chapters.value.indices) return
+        val sig = currentTypesetSignature()
+        val missing = synchronized(adjacentLock) {
+            checkAdjacentSignature(sig)
+            listOf(center - 1, center + 1).any {
+                it in _chapters.value.indices && !adjacentPages.containsKey(it)
+            }
+        }
+        if (missing) preloadAdjacent(center)
+    }
+
     /** 同步尝试从相邻章预排缓存取跨章目标页，并锁定为待提交目标（供零等待点击/拖动）。 */
     fun resolveAdjacentTurn(dir: Int): RenderedPage? {
         val fromChapter = _chapterIndex.value
@@ -772,8 +791,8 @@ class ReaderViewModel(
 
     fun currentPercent(): Float {
         val page = _pages.value.getOrNull(_pageIndex.value) ?: return 0f
-        // 全局字符位置 = 当前页末字的全局偏移（charOffset 已是全书绝对偏移）
-        val absoluteOffset = page.endCharOffset.coerceAtLeast(0)
+        // 与 ProgressEntity.charOffset 保持同口径：取当前页首字的全书绝对码点偏移
+        val absoluteOffset = page.startCharOffset.coerceAtLeast(0)
         return (absoluteOffset.toFloat() / totalChars.toFloat() * 100f).coerceIn(0f, 100f)
     }
 
@@ -859,13 +878,9 @@ class ReaderViewModel(
     /** 从搜索结果跳转：取消后台搜索、加载对应章节并定位到命中偏移所在页。 */
     fun jumpToHit(hit: SearchHit) {
         cancelSearch()
-        flushProgress()
-        launchChapterLoad { loadChapter(hit.chapterIndex, hit.charOffset); touchRead() }
+        flushProgress(markRead = true)
+        launchChapterLoad { loadChapter(hit.chapterIndex, hit.charOffset) }
     }
-
-
-    /** 仅标记已读时间：真翻页/章节跳转/搜索跳转才调用；打开书、改设置排版不算。 */
-    private suspend fun touchRead() = withContext(Dispatchers.IO) { db.bookDao().touch(book.id) }
 
     /**
      * 保存续读进度。markRead=true 同时更新 lastReadAt（算作已读）。
@@ -886,20 +901,42 @@ class ReaderViewModel(
         flushProgress()
     }
 
-    /** 把待写进度强制落盘（退出/切后台/翻章/到达间隔时调用）。 */
-    fun flushProgress() {
-        val entity = pendingProgress ?: return
+    /**
+     * 把待写进度与已读时间合并强制落盘（退出/切后台/切章/跳转/到达间隔时调用）。
+     * markRead=true 让本次写入顺带更新 lastReadAt；写盘串行并按时间戳防旧覆盖新。
+     */
+    fun flushProgress(markRead: Boolean = false) {
+        if (markRead) pendingTouch = true
+        val entity = pendingProgress
         val touch = pendingTouch
+        if (entity == null && !touch) return
         lastProgressSaveAt = System.currentTimeMillis()
         pendingProgress = null
         pendingTouch = false
-        viewModelScope.launch(Dispatchers.IO) {
-            progressDao.save(entity)
+        val prev = progressWriteJob
+        val job = viewModelScope.launch(progressDispatcher) {
+            try {
+                prev?.join()
+            } catch (_: CancellationException) {
+                // 上一次被取消不影响本次写入
+            }
+            if (!isActive) return@launch
+            if (entity != null) {
+                val existing = progressDao.forBook(book.id)
+                if (existing == null || entity.updatedAt >= existing.updatedAt) {
+                    progressDao.save(entity)
+                }
+            }
             if (touch) db.bookDao().touch(book.id)
         }
+        progressWriteJob = job
+        ProgressFlushTracker.track(job)
     }
 
     private var pendingTouch: Boolean = false
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val progressDispatcher = Dispatchers.IO.limitedParallelism(1)
+    private var progressWriteJob: Job? = null
 
     override fun onCleared() {
         clearAdjacentCache()
@@ -909,15 +946,23 @@ class ReaderViewModel(
         // ViewModel 清除时 viewModelScope 已取消，用 NonCancellable 独立协程保证最后进度落盘。
         val entity = pendingProgress
         val touch = pendingTouch
-        if (entity != null) {
-            CoroutineScope(Dispatchers.IO + NonCancellable).launch {
+        pendingProgress = null
+        pendingTouch = false
+        if (entity != null || touch) {
+            val job = CoroutineScope(progressDispatcher + NonCancellable).launch {
                 try {
-                    progressDao.save(entity)
+                    if (entity != null) {
+                        val existing = progressDao.forBook(book.id)
+                        if (existing == null || entity.updatedAt >= existing.updatedAt) {
+                            progressDao.save(entity)
+                        }
+                    }
                     if (touch) db.bookDao().touch(book.id)
                 } catch (e: Exception) {
                     // 进程退出时的兜底写盘，失败不影响 UI
                 }
             }
+            ProgressFlushTracker.track(job)
         }
         super.onCleared()
     }

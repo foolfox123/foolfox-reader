@@ -9,6 +9,7 @@
 
 #include <iostream>
 #include <string>
+#include <string_view>
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -30,7 +31,7 @@ int main(int argc, char** argv) {
     for (const reader::Chapter& ch : chapters) {
         std::cout << "--- [" << ch.index << "] " << ch.title
                   << " (offset=" << ch.charOffset << ") ---\n";
-        std::u32string text = parser.chapterText(ch.index);
+        std::u32string_view text = parser.chapterView(ch.index);
         std::cout << reader::u32ToUtf8(text) << '\n';
     }
     return 0;

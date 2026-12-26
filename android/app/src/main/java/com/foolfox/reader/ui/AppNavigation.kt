@@ -20,8 +20,6 @@ import com.foolfox.reader.data.BookRepository
 import com.foolfox.reader.ui.reader.ReaderScreen
 import com.foolfox.reader.ui.reader.ReaderStats
 import com.foolfox.reader.ui.shelf.ShelfScreen
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
 
 /** 顶层导航：书架列表（含「我的」Tab）与阅读页之间的切换。 */
 @Composable
@@ -30,15 +28,7 @@ fun AppNavigation() {
     // 当前书架仅内存保存：进入默认 books1，验证通过后切到 books2，重启应用回到 books1。
     var currentShelf by remember { mutableStateOf(BookRepository.SHELF_BOOKS1) }
 
-    // 章节解析规则修复后，按绝对字符偏移把旧进度映射到新章节索引（各只执行一次）。
     val context = LocalContext.current
-    LaunchedEffect(Unit) {
-        val repo = BookRepository(context)
-        withContext(Dispatchers.IO) {
-            repo.migrateProgressChapters()
-            repo.migrateTxtBlankTitleProgress()
-        }
-    }
 
     // —— 阅读统计：双状态驱动 ——
     // 状态1：是否在阅读页。用 readingBook != null 作 key，切书（书A→书B）时布尔值不变，

@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace reader {
@@ -14,7 +15,7 @@ struct Chapter {
 };
 
 // Parser 抽象基类：TXT / EPUB 各自实现。
-// 约定：open() 后 chapters() 与 chapterText() 才有效。
+// 约定：open() 后 chapters() 与 chapterView() 才有效。
 class BookParser {
 public:
     virtual ~BookParser() = default;
@@ -28,8 +29,8 @@ public:
     // 返回章节列表（const 引用，避免每次 JNI 调用复制整张表）。
     virtual const std::vector<Chapter>& chapters() const = 0;
 
-    // 返回指定章节的正文（Unicode 码点序列，const 引用避免整章复制）。
-    virtual const std::u32string& chapterText(size_t index) = 0;
+    // 返回指定章节的正文视图（Unicode 码点序列，零拷贝；视图在 parser 存活期间有效）。
+    virtual std::u32string_view chapterView(size_t index) = 0;
 
     // 返回指定章节的码点长度，不复制正文（供全书总字数统计）。
     virtual size_t chapterLength(size_t index) const = 0;

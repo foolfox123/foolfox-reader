@@ -47,7 +47,7 @@ bool isChapterMark(char32_t c) {
 
 // 识别章节标题行：匹配 "第<数字/中文数字>+<章节卷部回篇集>" 及其变体。
 // 要求：行的起始（可含空白）即为标题，标题标记后可以是空白、标点或文字。
-bool matchChapterTitle(const std::u32string& line, std::string& outTitle) {
+bool matchChapterTitle(std::u32string_view line, std::string& outTitle) {
     size_t i = 0;
     while (i < line.size() && isSpace(line[i])) {
         ++i;
@@ -75,7 +75,7 @@ bool matchChapterTitle(const std::u32string& line, std::string& outTitle) {
         return false;
     }
     // 仿 Anyview「回合」排除：标记为「回」且整行含「回合」→ 多为正文叙述，非章节。
-    if (line[i] == U'回' && line.find(U"回合") != std::u32string::npos) {
+    if (line[i] == U'回' && line.find(U"回合") != std::u32string_view::npos) {
         return false;
     }
     ++i;
@@ -116,8 +116,6 @@ bool TxtParser::open(const std::string& path) {
     chapters_.clear();
     spans_.clear();
     fullText_.clear();
-    cachedChapterIndex_ = static_cast<size_t>(-1);
-    cachedChapterText_.clear();
     title_.clear();
     encoding_.clear();
 
@@ -156,7 +154,7 @@ bool TxtParser::open(const std::string& path) {
             ++lineEnd;
         }
         std::string title;
-        if (matchChapterTitle(text.substr(pos, lineEnd - pos), title)) {
+        if (matchChapterTitle(std::u32string_view(text.data() + pos, lineEnd - pos), title)) {
             size_t after = lineEnd;
             if (after < text.size()) {
                 if (text[after] == U'\r' && after + 1 < text.size() && text[after + 1] == U'\n') {
@@ -242,17 +240,12 @@ const std::vector<Chapter>& TxtParser::chapters() const {
     return chapters_;
 }
 
-const std::u32string& TxtParser::chapterText(size_t index) {
-    static const std::u32string empty;
+std::u32string_view TxtParser::chapterView(size_t index) {
     if (index >= spans_.size()) {
-        return empty;
+        return {};
     }
-    if (cachedChapterIndex_ != index) {
-        const auto& span = spans_[index];
-        cachedChapterText_ = fullText_.substr(span.first, span.second - span.first);
-        cachedChapterIndex_ = index;
-    }
-    return cachedChapterText_;
+    const auto& span = spans_[index];
+    return std::u32string_view(fullText_.data() + span.first, span.second - span.first);
 }
 
 size_t TxtParser::chapterLength(size_t index) const {
