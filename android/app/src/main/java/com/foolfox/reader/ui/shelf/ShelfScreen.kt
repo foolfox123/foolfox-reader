@@ -68,6 +68,7 @@ import kotlin.math.roundToInt
 import kotlin.system.exitProcess
 import java.text.Collator
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import com.foolfox.reader.R
 import com.foolfox.reader.data.BookEntity
 import com.foolfox.reader.data.BookRepository
@@ -96,6 +97,8 @@ fun ShelfScreen(
     var renameBook by remember { mutableStateOf<BookEntity?>(null) }
     var showCloseDialog by remember { mutableStateOf(false) }
     var verifyTrigger by remember { mutableIntStateOf(0) }
+    var treeImportState by remember { mutableStateOf<TreeImportProgress?>(null) }
+    val importCancel = remember { AtomicBoolean(false) }
     val scope = rememberCoroutineScope()
     // 各厂商/卓易通文件选择器对 MIME 过滤支持不一，统一放行选择、在导入时严格按扩展名白名单校验。
     val importLauncher = rememberLauncherForActivityResult(
@@ -106,24 +109,52 @@ fun ShelfScreen(
             val result = vm.importFiles(uris)
             vm.scanBooks()
             val msg = buildString {
-                if (result.imported > 0) {
-                    append("已导入 ${result.imported} 个文件")
-                    if (result.renamed > 0) append("（${result.renamed} 个自动改名）")
-                }
-                if (result.rejected > 0) {
+                appendImportSummary(this, result.imported, result.renamed, result.rejected, result.failed)
+                if (isEmpty()) append("仅支持 TXT / EPUB / TTF / OTF / TTC")
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        }
+    }
+    val treeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val collected = vm.collectTree(treeUri)
+            if (collected.uris.isEmpty()) {
+                Toast.makeText(
+                    context,
+                    collected.emptyReason ?: "所选文件夹没有可导入的文件",
+                    Toast.LENGTH_LONG,
+                ).show()
+                return@launch
+            }
+            importCancel.set(false)
+            treeImportState = TreeImportProgress(0, collected.uris.size, "", collected.capped)
+            val result = vm.importFiles(
+                collected.uris,
+                onProgress = { i, total, name ->
+                    treeImportState = TreeImportProgress(i, total, name, collected.capped)
+                },
+                shouldCancel = { importCancel.get() },
+            )
+            treeImportState = null
+            vm.scanBooks()
+            val msg = buildString {
+                appendImportSummary(this, result.imported, result.renamed, result.rejected, result.failed)
+                if (result.cancelled) {
                     if (isNotEmpty()) append("，")
-                    append("${result.rejected} 个格式不支持")
+                    append("已取消，已完成的文件已保留")
                 }
-                if (result.failed > 0) {
-                    if (isNotEmpty()) append("，")
-                    append("${result.failed} 个导入失败")
+                if (collected.capped) {
+                    if (isNotEmpty()) append("；")
+                    append("超出单次上限（500 个文件 / 1 GB），请分批导入")
                 }
                 if (isEmpty()) append("仅支持 TXT / EPUB / TTF / OTF / TTC")
             }
             Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
         }
     }
-    val onImport: () -> Unit = { importLauncher.launch(arrayOf("*/*")) }
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -133,7 +164,8 @@ fun ShelfScreen(
     ) {
         ShelfTopBar(
             shelf = currentShelf,
-            onAdd = onImport,
+            onPickFiles = { importLauncher.launch(arrayOf("*/*")) },
+            onPickFolder = { treeLauncher.launch(null) },
             onTitleClick = {
                 if (currentShelf == BookRepository.SHELF_BOOKS1) {
                     verifyTrigger++
@@ -247,10 +279,60 @@ fun ShelfScreen(
         )
     }
 
+    treeImportState?.let { st ->
+        AlertDialog(
+            onDismissRequest = { importCancel.set(true) },
+            title = { Text("正在导入") },
+            text = {
+                Column {
+                    Text("正在导入 ${st.current}/${st.total}：${st.name}", fontSize = 14.sp)
+                    if (st.capped) {
+                        Text(
+                            "文件夹超出单次上限，仅导入前 ${st.total} 个文件",
+                            fontSize = 12.sp,
+                            color = Color(0xFF999999),
+                            modifier = Modifier.padding(top = 6.dp),
+                        )
+                    }
+                }
+            },
+            confirmButton = { TextButton(onClick = { importCancel.set(true) }) { Text("取消") } },
+            dismissButton = null,
+        )
+    }
+
     ShelfAuthGate(
         trigger = verifyTrigger,
         onVerified = { onShelfChange(BookRepository.SHELF_BOOKS2) },
     )
+}
+
+private data class TreeImportProgress(
+    val current: Int,
+    val total: Int,
+    val name: String,
+    val capped: Boolean,
+)
+
+private fun appendImportSummary(
+    sb: StringBuilder,
+    imported: Int,
+    renamed: Int,
+    rejected: Int,
+    failed: Int,
+) {
+    if (imported > 0) {
+        sb.append("已导入 $imported 个文件")
+        if (renamed > 0) sb.append("（$renamed 个自动改名）")
+    }
+    if (rejected > 0) {
+        if (sb.isNotEmpty()) sb.append("，")
+        sb.append("$rejected 个格式不支持")
+    }
+    if (failed > 0) {
+        if (sb.isNotEmpty()) sb.append("，")
+        sb.append("$failed 个导入失败")
+    }
 }
 
 /**
@@ -280,11 +362,13 @@ private fun ShelfCellBox(content: @Composable BoxScope.() -> Unit) {
 @Composable
 private fun ShelfTopBar(
     shelf: String,
-    onAdd: () -> Unit,
+    onPickFiles: () -> Unit,
+    onPickFolder: () -> Unit,
     onTitleClick: () -> Unit,
     onCloseRequest: () -> Unit,
 ) {
     val label = if (shelf == BookRepository.SHELF_BOOKS2) "我的书架" else "书架"
+    var addMenuExpanded by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier.fillMaxWidth().background(Color(0xFF7D5532)).padding(12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -300,8 +384,23 @@ private fun ShelfTopBar(
             modifier = Modifier.weight(1f).clickable(onClick = onTitleClick),
             textAlign = TextAlign.Center,
         )
-        IconButton(onClick = onAdd) {
-            Icon(Icons.Default.Add, contentDescription = "添加书籍", tint = Color(0xFFFFF0D8))
+        Box {
+            IconButton(onClick = { addMenuExpanded = true }) {
+                Icon(Icons.Default.Add, contentDescription = "添加书籍", tint = Color(0xFFFFF0D8))
+            }
+            DropdownMenu(
+                expanded = addMenuExpanded,
+                onDismissRequest = { addMenuExpanded = false },
+            ) {
+                DropdownMenuItem(
+                    text = { Text("选择文件") },
+                    onClick = { addMenuExpanded = false; onPickFiles() },
+                )
+                DropdownMenuItem(
+                    text = { Text("选择文件夹") },
+                    onClick = { addMenuExpanded = false; onPickFolder() },
+                )
+            }
         }
     }
 }

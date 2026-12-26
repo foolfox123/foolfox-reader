@@ -116,6 +116,8 @@ bool TxtParser::open(const std::string& path) {
     chapters_.clear();
     spans_.clear();
     fullText_.clear();
+    cachedChapterIndex_ = static_cast<size_t>(-1);
+    cachedChapterText_.clear();
     title_.clear();
     encoding_.clear();
 
@@ -220,12 +222,17 @@ const std::vector<Chapter>& TxtParser::chapters() const {
     return chapters_;
 }
 
-std::u32string TxtParser::chapterText(size_t index) {
+const std::u32string& TxtParser::chapterText(size_t index) {
+    static const std::u32string empty;
     if (index >= spans_.size()) {
-        return {};
+        return empty;
     }
-    const auto& span = spans_[index];
-    return fullText_.substr(span.first, span.second - span.first);
+    if (cachedChapterIndex_ != index) {
+        const auto& span = spans_[index];
+        cachedChapterText_ = fullText_.substr(span.first, span.second - span.first);
+        cachedChapterIndex_ = index;
+    }
+    return cachedChapterText_;
 }
 
 size_t TxtParser::chapterLength(size_t index) const {

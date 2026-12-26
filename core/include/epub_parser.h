@@ -12,7 +12,7 @@ public:
     bool open(const std::string& path) override;
     bool openMetaOnly(const std::string& path) override;
     const std::vector<Chapter>& chapters() const override;
-    std::u32string chapterText(size_t index) override;
+    const std::u32string& chapterText(size_t index) override;
     size_t chapterLength(size_t index) const override;
     std::string title() const override;
     std::string author() const override;

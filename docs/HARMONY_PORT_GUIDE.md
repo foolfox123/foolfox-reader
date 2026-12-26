@@ -1,6 +1,6 @@
 # 狐狸阅读器 — 技术架构与 HarmonyOS 端移植指南
 
-> 基线版本：`Android 1.0.49`（versionCode 50，正式版，2026-12-25）
+> 基线版本：`Android 1.0.50`（versionCode 51，2026-12-26）
 > 用途：为后续 HarmonyOS 端（ArkTS + ArkUI + NAPI）提供可直接照做的架构、接口、参数与避坑清单。
 > 原则：**复用 `core/` 的 C++17 源码，只重写平台绑定层与 UI 层**，保证两端解析、编码、章节、进度口径一致。
 
@@ -47,7 +47,7 @@
          → Typesetter.paginate(cps, config) → List<RenderedPage> → Canvas 绘制
 翻页     → tapTurn / finishDrag → graphicsLayer.translationX 两页平移
          → commitTurnTarget → saveProgress(60s 节流) → preloadNext
-搜索     → nativeSearchBook(path, keyword) → JSON → SearchHit[] → 列表高亮
+搜索     → nativeSearchBookPage(path, keyword, chapter, offset, 100) 分批 → JSON → SearchHit[] 流式追加
 ```
 
 ---
@@ -102,7 +102,8 @@ target_link_options(reader-jni PRIVATE -Wl,--gc-sections)
 | `reader_parse_book(path)` | 全书解析、章节列表、`charOffset`、`totalChars` | JSON，`reader_free` |
 | `reader_chapter_text(path, index)` | 章节 UTF-8 正文 + `charOffset`（CLI / 调试用） | JSON，`reader_free` |
 | `reader_chapter_cps(path, index, int32_t* out, int capacity)` | **移动端主路径**：码点直传 | 实际码点数；`> capacity` 表示缓冲不足且 `out` 未写入；`-1` 失败 |
-| `reader_search_book(path, keyword)` | 全书搜索，最多 200 条，含上下文/百分比/高亮位置 | JSON，`reader_free` |
+| `reader_search_book_page(path, keyword, startChapter, startCharOffset, maxMatches)` | **移动端主路径**：游标式分批全书搜索，含 `hasMore` / `nextChapter` / `nextCharOffset` / `scannedPercent` | JSON，`reader_free` |
+| `reader_search_book(path, keyword)` | 全书搜索兼容包装，等价于从第 0 章 0 偏移取 200 条 | JSON，`reader_free` |
 | `reader_release_cache()` | 释放解析器缓存（低内存时调用） | void |
 | `reader_free(ptr)` | 释放上述字符串 | void |
 
@@ -161,7 +162,8 @@ harmony/entry/src/main/cpp/
 | `parseBook(path)` | `reader_parse_book` | string | JSON string |
 | `parseMeta(path)` | `reader_parse_meta` | string | JSON string |
 | `chapterCodePoints(path, index, capacityHint)` | `reader_chapter_cps` | string, number, number | `Int32Array`（内部处理两段式分配） |
-| `searchBook(path, keyword)` | `reader_search_book` | string, string | JSON string |
+| `searchBookPage(path, keyword, chapter, offset, maxMatches)` | `reader_search_book_page` | string, string, number, number, number | JSON string |
+| `searchBook(path, keyword)` | `reader_search_book`（兼容包装） | string, string | JSON string |
 | `releaseCache()` | `reader_release_cache` | — | void |
 
 `chapterCodePoints` 建议封装两段式协议，ArkTS 侧一次调用直接拿到 `Int32Array`：
@@ -212,7 +214,8 @@ harmony/entry/src/main/cpp/
 | 正文绘制 | Canvas 逐字 `drawText`，字宽缓存 4096 LRU（键含字体、字号、**bold**） |
 | 行距 | 净空 0%~100%，默认 5%，每 5 一档；行高 = `fontSize × (1 + pct/100)` |
 | 段间距 | 固定 `(lineHeightPx - fontSizePx) * 1.2`，无下限 |
-| 首行缩进 | 2 个全角空格 |
+| 每章首行 | `titleScale = 1.2`：字号与行高均为正文 1.2 倍，顶格、不做两端对齐，基线下方绘制下划线（继承正文 typeface / bold / 颜色） |
+| 首行缩进 | 2 个全角空格（章首行除外） |
 | 标点避头尾 | 挤压法：行首禁则标点挤到当前行末尾（允许略超宽） |
 | 字号默认 / 边距默认 | 20 sp / 24 dp |
 
@@ -262,6 +265,7 @@ harmony/entry/src/main/cpp/
 - 字号/行距/边距/主题/字体/加粗：面板内**预览不落盘**，确认才写偏好，取消完整还原（进入面板时保存 before 快照）。
 - 音量键翻页、字体加粗：字体加粗跟随字体面板的预览/确认/取消；音量键翻页开关点按即生效并落盘，**面板打开期间仍不翻页、只调音量**。
 - 字体加粗实现方式：`Paint.isFakeBoldText`（Skia 合成粗体），对已粗字体照常允许叠加；字宽缓存的 key 必须包含 `bold`。
+- 每章首行下划线：排版阶段给 `PageLine.isTitle` 打标；绘制时用 `titlePaint`（`textSize × 1.2`）按实测字宽绘制，并 `drawLine` 画下划线（偏移取 `fontMetrics.underlinePosition`，无效则 `textSize × 0.12`；线宽 `max(1, textSize × 0.06)`）；翻页层复用 `PageBody` 自动一致。
 - 加密书架：生物识别优先，失败 3 次 / 锁定 / 不可用 → 降级数字口令（默认 `456`，明文存偏好）；书架切换与改密共用 `ShelfAuthGate`；改密成功不提示、不跳转，留在「更多设置」面板；倒计时输入 1–100 分钟跳系统时钟并尽量自动开始计时。
 
 ---
@@ -276,7 +280,7 @@ harmony/entry/src/main/cpp/
 | Parser LRU = 1 | `kMaxCachedParsers = 1` | 常驻 native 内存只保留一本全书 UTF-32；低内存时 `reader_release_cache()` |
 | 章节 LRU = 5 | `LinkedHashMap` 容量 5 | 正文码点数组复用，控制 Java/ArkTS 堆占用 |
 | 字宽 LRU = 4096 | `WidthKey`（字体/字号/bold） | 逐字测量只做一次 |
-| 提前终止分页 | `previewChapterPage` / `prepareTurnTarget(dir>0)` 传 `stopAfterOffset = 0L` 只排首页，提交后 `relayoutFullChapter` 后台补齐 | 跳转预览与跨章预取无整章排版 CPU 尖峰 |
+| 按需分页与整章预排 | `prepareTurnTarget` 一次排完整章，去掉两段式后台重排；仅滑块预览按需 `stopAfterOffset` 提前终止 | 跨章页列表始终完整，避免新章第一页卡顿与两段式补排尖峰 |
 | 硬件层翻页动画 | `graphicsLayer` 两页平移，无离屏 Bitmap | 逐帧不重绘文字；规避 P40 上 PingFang Heavy 翻页回退默认字体 |
 | 节流与暂停 | 进度 60s、统计暂停落盘、时钟后台停表 | 无后台轮询与无谓 IO |
 | 包体积 | `-Os -ffunction-sections -Wl,--gc-sections`、仅 `material-icons-core` 5 个图标 | `libreader-jni.so` 约 512 KB，正式包仅 `arm64-v8a` 约 4 MB |

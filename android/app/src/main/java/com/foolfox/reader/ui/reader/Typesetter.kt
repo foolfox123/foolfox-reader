@@ -23,6 +23,7 @@ data class PageLine(
     val charOffset: Long,       // 行首的全局码点偏移
     val endCharOffset: Long,    // 行尾（不含）的全局码点偏移
     val isParagraphEnd: Boolean,// 段末行：不参与两端对齐
+    val isTitle: Boolean = false,// 每章首行：大字号 + 下划线，不做两端对齐
 )
 
 /** 一页渲染数据：排版产物与绘制共用同一套结构。 */
@@ -45,9 +46,13 @@ data class TypesetConfig(
     val density: Float,
     val fontScale: Float,
     val bold: Boolean = false,
+    val titleScale: Float = 1.2f, // 每章首行相对正文的字号倍数
 )
 
 object Typesetter {
+
+    /** 章首行相对正文的字号倍数（排版与绘制共用）。 */
+    const val TITLE_SCALE = 1.2f
 
     /** 排版与绘制共享的字宽缓存：按字体/字号/加粗失效，LRU 上限控制内存。 */
     private data class WidthKey(val typeface: Typeface?, val textSizePx: Float, val bold: Boolean)
@@ -64,12 +69,19 @@ object Typesetter {
         charWidthCache[cp] ?: paint.measureText(String(Character.toChars(cp))).also { charWidthCache[cp] = it }
     }
 
-    fun computeLineDrawMetrics(lines: List<PageLine>, paint: Paint): List<LineDrawMetrics> {
+    fun computeLineDrawMetrics(
+        lines: List<PageLine>,
+        paint: Paint,
+        titlePaint: Paint? = null,
+    ): List<LineDrawMetrics> {
         val key = WidthKey(paint.typeface, paint.textSize, paint.isFakeBoldText)
+        val titleKey = titlePaint?.let { WidthKey(it.typeface, it.textSize, it.isFakeBoldText) }
         return lines.map { line ->
+            val p = if (line.isTitle && titlePaint != null) titlePaint else paint
+            val k = if (line.isTitle && titleKey != null) titleKey else key
             val cps = line.text.codePoints().toArray()
             val chars = Array(cps.size) { String(Character.toChars(cps[it])) }
-            val widths = FloatArray(cps.size) { i -> charWidth(cps[i], paint, key) }
+            val widths = FloatArray(cps.size) { i -> charWidth(cps[i], p, k) }
             LineDrawMetrics(chars, widths)
         }
     }
@@ -139,6 +151,10 @@ object Typesetter {
             val text = buildString { for (k in start until end) append(Char(cps[k])) }
             if (text.contains("回合")) return false
         }
+        if (end > start) {
+            val last = cps[end - 1]
+            if (last == '。'.code || last == '.'.code) return false
+        }
         return end - start <= 40
     }
 
@@ -154,6 +170,8 @@ object Typesetter {
     ): List<RenderedPage> {
         val fontSizePx = cfg.fontSizeSp * cfg.density * cfg.fontScale
         val lineHeightPx = cfg.lineHeightSp * cfg.density * cfg.fontScale
+        val titleFontSizePx = fontSizePx * cfg.titleScale
+        val titleLineHeightPx = lineHeightPx * cfg.titleScale
         val cw = cfg.contentWidthPx
         val ch = cfg.contentHeightPx
         if (cw <= 0f || ch <= 0f || lineHeightPx <= 0f) return emptyList()
@@ -165,9 +183,11 @@ object Typesetter {
             if (cfg.typeface != null) typeface = cfg.typeface
             isFakeBoldText = cfg.bold
         }
+        val titlePaint = Paint(paint).apply { textSize = titleFontSizePx }
         val widthKey = WidthKey(paint.typeface, paint.textSize, cfg.bold)
+        val titleWidthKey = WidthKey(titlePaint.typeface, titlePaint.textSize, cfg.bold)
         // 与绘制共享字宽缓存，避免跨章/重排重复 measureText
-        fun cpWidth(cp: Int): Float = charWidth(cp, paint, widthKey)
+        fun cpWidth(cp: Int, p: Paint = paint, key: WidthKey = widthKey): Float = charWidth(cp, p, key)
         // 段首缩进宽度：固定 2 个汉字宽，完全仿 Anyview —— 用 Paint 实测「安阅」两字，
         // 不再依赖原文空格（原文段首空格已在切段时清除），避免某些字体下全角空格宽度与汉字不一致。
         val indentW = paint.measureText("安阅")
@@ -218,17 +238,23 @@ object Typesetter {
         }
 
         for (para in paras) {
-            // 章节标题行顶格（不缩进）；正文段落首行缩进 2 字。原文空格已在切段时清除，不会叠加。
-            val paraIndent = if (isChapterTitleLine(cps, para.start, para.end)) 0f else indentW
+            // 每章首行（TXT 章节标题 / EPUB 章内首行）加大加下划线并顶格；
+            // 正文段落首行缩进 2 字。原文空格已在切段时清除，不会叠加。
+            val isTitlePara = paraIndex == 0
+            val paraIndent = if (isTitlePara || isChapterTitleLine(cps, para.start, para.end)) 0f else indentW
             var pos = para.start
             var firstLineOfPara = true
             while (pos < para.end) {
                 val lineStart = pos
+                val isTitleLine = isTitlePara && firstLineOfPara
+                val linePaint = if (isTitleLine) titlePaint else paint
+                val lineKey = if (isTitleLine) titleWidthKey else widthKey
+                val lineHeight = if (isTitleLine) titleLineHeightPx else lineHeightPx
                 var used = if (pos == para.start) paraIndent else 0f
 
                 // 逐字累加实测宽度，超过正文宽度即断行
                 while (pos < para.end) {
-                    val w = cpWidth(cps[pos])
+                    val w = cpWidth(cps[pos], linePaint, lineKey)
                     if (used + w > cw) break
                     used += w
                     pos++
@@ -248,17 +274,17 @@ object Typesetter {
                 val startX = if (lineStart == para.start) paraIndent else 0f
                 // 只累加实测字宽，不创建逐字对象；绘制时按同样的字宽与字距还原坐标
                 var naturalW = 0f
-                for (k in lineStart until lineEnd) naturalW += cpWidth(cps[k])
+                for (k in lineStart until lineEnd) naturalW += cpWidth(cps[k], linePaint, lineKey)
 
-                // 两端对齐：满行把 (行宽 - 实测字宽) 均摊到字间距；段末行不拉伸
-                val extra = if (!isParaEnd) (cw - startX - naturalW) else 0f
+                // 两端对齐：满行把 (行宽 - 实测字宽) 均摊到字间距；段末行与标题行不拉伸
+                val extra = if (!isParaEnd && !isTitleLine) (cw - startX - naturalW) else 0f
                 val count = lineEnd - lineStart
                 val gap = if (extra > 0f && count > 1) extra / (count - 1) else 0f
 
                 // 段间距：每个非首段的第一行上方追加一段空白（1.2×净空）；页首（pageLines 为空）不加，避免浪费顶部空间。
                 val spacingBefore = if (firstLineOfPara && paraIndex > 0) paraSpacingPx else 0f
                 // 换页判断：把段间距也算进去，避免段间距把首行挤出页底。
-                if (pageLines.isNotEmpty() && y + spacingBefore + lineHeightPx > ch) {
+                if (pageLines.isNotEmpty() && y + spacingBefore + lineHeight > ch) {
                     if (flushPage()) return pages
                     y = 0f
                 }
@@ -283,9 +309,10 @@ object Typesetter {
                         charOffset = baseCharOffset + lineRelStart.toLong(),
                         endCharOffset = baseCharOffset + lineRelEnd.toLong(),
                         isParagraphEnd = isParaEnd,
+                        isTitle = isTitleLine,
                     )
                 )
-                y += lineHeightPx
+                y += lineHeight
                 pageEndOffset = baseCharOffset + lineRelEnd.toLong()
             }
             paraIndex++

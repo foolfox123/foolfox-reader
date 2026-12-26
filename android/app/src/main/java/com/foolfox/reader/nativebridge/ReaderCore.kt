@@ -13,6 +13,13 @@ object ReaderCore {
     external fun nativeParseBook(path: String): String
     external fun nativeParseMeta(path: String): String
     external fun nativeSearchBook(path: String, keyword: String): String
+    external fun nativeSearchBookPage(
+        path: String,
+        keyword: String,
+        startChapter: Int,
+        startCharOffset: Long,
+        maxMatches: Int,
+    ): String
     external fun nativeReleaseCache()
 
     /**

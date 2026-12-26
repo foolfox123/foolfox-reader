@@ -957,7 +957,9 @@ private fun DraggableScrollbarBox(
 fun SearchPanel(
     hits: List<SearchHit>,
     chapters: List<ChapterInfo>,
+    status: SearchStatus = SearchStatus(),
     onSearch: (String) -> Unit,
+    onStop: () -> Unit = {},
     onHitClick: (SearchHit) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -1006,12 +1008,37 @@ fun SearchPanel(
 
         // 结果列表：深灰底白字，内容超出一屏时右侧显示可拖动滚动条
         val listState = rememberLazyListState()
-        DraggableScrollbarBox(listState = listState, thumbColor = Color.White) {
-            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                itemsIndexed(hits) { _, hit ->
-                    val chapterTitle = chapters.getOrNull(hit.chapterIndex)?.title
-                        ?: "第 ${hit.chapterIndex + 1} 节"
-                    SearchHitRow(hit = hit, chapterTitle = chapterTitle, onClick = { onHitClick(hit) })
+        Column(modifier = Modifier.fillMaxSize().weight(1f)) {
+            DraggableScrollbarBox(listState = listState, thumbColor = Color.White) {
+                LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                    itemsIndexed(hits) { _, hit ->
+                        val chapterTitle = chapters.getOrNull(hit.chapterIndex)?.title
+                            ?: "第 ${hit.chapterIndex + 1} 节"
+                        SearchHitRow(hit = hit, chapterTitle = chapterTitle, onClick = { onHitClick(hit) })
+                    }
+                }
+            }
+        }
+        // 底部状态行：流式搜索进度/停止、完成总数与软上限提示，仿 AnyView 的加载中脚视图
+        val footerText = when {
+            status.running -> "搜索中… 已找到 ${hits.size} 条 · 已扫描 ${String.format("%.0f", status.scannedPercent)}%"
+            status.capped -> "已显示前 ${hits.size} 条，请换更精确的关键词"
+            status.hasSearched -> if (hits.isEmpty()) "未找到结果" else "共 ${hits.size} 条结果"
+            else -> ""
+        }
+        if (footerText.isNotEmpty() || status.running) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(Color(0xFF333333))
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(footerText, color = Color(0xFFBBBBBB), fontSize = 12.sp, modifier = Modifier.weight(1f))
+                if (status.running) {
+                    TextButton(onClick = onStop) {
+                        Text("停止", color = Color.White, fontSize = 13.sp)
+                    }
                 }
             }
         }
@@ -1036,8 +1063,13 @@ private fun SearchHitRow(hit: SearchHit, chapterTitle: String, onClick: () -> Un
         Text(
             text = buildAnnotatedString {
                 val ctx = hit.context
-                val start = hit.matchStart.coerceIn(0, ctx.length)
-                val end = (start + hit.matchLen).coerceIn(start, ctx.length)
+                // C++ 返回的 matchStart/matchLen 是码点下标，Context 为 UTF-16 String，
+                // 含代理对（emoji / 增补平面汉字）时必须按码点换算，否则高亮整体错位。
+                val cpTotal = ctx.codePointCount(0, ctx.length)
+                val cpStart = hit.matchStart.coerceIn(0, cpTotal)
+                val cpEnd = (cpStart + hit.matchLen).coerceIn(cpStart, cpTotal)
+                val start = ctx.offsetByCodePoints(0, cpStart)
+                val end = ctx.offsetByCodePoints(0, cpEnd)
                 append(ctx.substring(0, start))
                 withStyle(SpanStyle(color = Color(0xFFFF7043), fontWeight = FontWeight.Bold)) {
                     append(ctx.substring(start, end))
