@@ -65,6 +65,8 @@ class BookRepository(private val context: Context) {
             for (old in existing.values) {
                 if (old.relativePath !in currentPaths) {
                     bookDao.delete(old)
+                    db.progressDao().deleteForBook(old.id)
+                    clearParseCache(old.id)
                     removed++
                 }
             }
@@ -253,77 +255,6 @@ class BookRepository(private val context: Context) {
         val failed: Int = 0,
         val cancelled: Boolean = false,
     )
-
-    /**
-     * 一次性迁移：章节解析修复后，第一章会重新出现在索引 0，旧进度的 chapterIndex 整体偏移。
-     * charOffset 是全书绝对码点偏移，不受章节切分影响，用它重新映射到新章节索引。
-     */
-    suspend fun migrateProgressChapters() = withContext(Dispatchers.IO) {
-        val prefs = context.getSharedPreferences("reader_settings", Context.MODE_PRIVATE)
-        val key = "chapter_index_migration_done"
-        if (prefs.getBoolean(key, false)) return@withContext
-        try {
-            val progressDao = db.progressDao()
-            for (p in progressDao.allOnce()) {
-                val book = bookDao.byId(p.bookId) ?: continue
-                val offsets = chapterOffsets(absolutePath(book))
-                if (offsets.isEmpty()) continue
-                val newIndex = chapterIndexFor(offsets, p.charOffset)
-                if (newIndex != p.chapterIndex) {
-                    progressDao.save(p.copy(chapterIndex = newIndex))
-                }
-            }
-            // 只在全部成功后写入标记，失败则下次启动重试。
-            prefs.edit().putBoolean(key, true).apply()
-        } catch (e: Exception) {
-            Log.e(TAG, "migrateProgressChapters failed", e)
-        }
-    }
-
-    private fun chapterOffsets(path: String): List<Long> {
-        val json = JSONObject(ReaderCore.nativeParseBook(path))
-        if (json.has("error")) return emptyList()
-        val arr = json.optJSONArray("chapters") ?: return emptyList()
-        val list = mutableListOf<Long>()
-        for (i in 0 until arr.length()) {
-            list.add(arr.getJSONObject(i).optLong("charOffset"))
-        }
-        return list
-    }
-
-    private fun chapterIndexFor(offsets: List<Long>, charOffset: Long): Int {
-        var idx = 0
-        for (i in offsets.indices) {
-            if (offsets[i] <= charOffset) idx = i
-        }
-        return idx
-    }
-
-    /**
-     * 一次性迁移：TXT 空标题降级后目录项减少，旧进度的 chapterIndex 整体偏移。
-     * charOffset 是全书绝对码点偏移，不受章节切分影响，用它重新映射到新章节索引。
-     */
-    suspend fun migrateTxtBlankTitleProgress() = withContext(Dispatchers.IO) {
-        val prefs = context.getSharedPreferences("reader_settings", Context.MODE_PRIVATE)
-        val key = "txt_blank_title_v3_migrated"
-        if (prefs.getBoolean(key, false)) return@withContext
-        try {
-            val progressDao = db.progressDao()
-            for (p in progressDao.allOnce()) {
-                val book = bookDao.byId(p.bookId) ?: continue
-                if (!book.relativePath.endsWith(".txt", ignoreCase = true)) continue
-                val offsets = chapterOffsets(absolutePath(book))
-                if (offsets.isEmpty()) continue
-                val newIndex = chapterIndexFor(offsets, p.charOffset)
-                if (newIndex != p.chapterIndex) {
-                    progressDao.save(p.copy(chapterIndex = newIndex))
-                }
-            }
-            prefs.edit().putBoolean(key, true).apply()
-        } catch (e: Exception) {
-            Log.e(TAG, "migrateTxtBlankTitleProgress failed", e)
-        }
-    }
 
     /** 把旧版 books/ 下的书（不含字体）迁移到 books1/，保留相对路径；字体由 FontRepository 迁到 books1/fonts。 */
     private fun migrateLegacyBooks(root: File) {

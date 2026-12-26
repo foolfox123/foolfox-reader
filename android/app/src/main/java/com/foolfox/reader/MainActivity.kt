@@ -46,8 +46,12 @@ class MainActivity : FragmentActivity() {
      */
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        // RUNNING_LOW(10) 及以上已覆盖 UI_HIDDEN(20)/BACKGROUND(40)/MODERATE/COMPLETE
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+        // TRIM_MEMORY_UI_HIDDEN(20) 只表示界面不可见（普通切后台），并非内存不足；
+        // 若据此清掉相邻章预排缓存，回前台首次跨章会退化成超时直切、丢失翻页动画。
+        // 只在真正内存紧张时回收：RUNNING_CRITICAL(15)、BACKGROUND(40)/MODERATE/COMPLETE。
+        if (level != ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN &&
+            level >= ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+        ) {
             ReaderCacheManager.trimMemory()
         }
     }

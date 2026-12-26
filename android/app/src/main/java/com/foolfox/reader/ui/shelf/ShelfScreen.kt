@@ -48,6 +48,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -72,6 +74,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import com.foolfox.reader.R
 import com.foolfox.reader.data.BookEntity
 import com.foolfox.reader.data.BookRepository
+import com.foolfox.reader.ui.reader.ProgressFlushTracker
 
 @Composable
 fun ShelfScreen(
@@ -271,6 +274,8 @@ fun ShelfScreen(
             confirmButton = {
                 TextButton(onClick = {
                     showCloseDialog = false
+                    // 同步等待尚未完成的进度写盘（最多 500ms），避免 exitProcess 丢最后进度与已读时间
+                    runBlocking { withTimeoutOrNull(500L) { ProgressFlushTracker.awaitAll() } }
                     (context as? Activity)?.finishAndRemoveTask()
                     exitProcess(0)
                 }) { Text("确定") }

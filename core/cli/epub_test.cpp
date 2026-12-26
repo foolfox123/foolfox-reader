@@ -30,7 +30,7 @@ int main(int argc, char** argv) {
     for (const reader::Chapter& ch : chapters) {
         std::cout << "--- [" << ch.index << "] " << ch.title
                   << " (offset=" << ch.charOffset << ") ---\n";
-        std::cout << reader::u32ToUtf8(parser.chapterText(ch.index)) << '\n';
+        std::cout << reader::u32ToUtf8(parser.chapterView(ch.index)) << '\n';
     }
     return 0;
 }

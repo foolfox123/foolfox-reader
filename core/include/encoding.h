@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace reader {
 
@@ -29,6 +30,6 @@ const char* encodingName(Encoding enc);
 
 // UTF-8 与 Unicode 码点序列互转（供各模块复用）。
 std::u32string utf8ToU32(const std::string& text);
-std::string u32ToUtf8(const std::u32string& text);
+std::string u32ToUtf8(std::u32string_view text);
 
 }  // namespace reader

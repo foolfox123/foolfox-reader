@@ -9,9 +9,12 @@
 #include "epub_parser.h"
 #include "file_util.h"
 #include "json_builder.h"
-#include "json_parser.h"
 #include "txt_parser.h"
+#ifndef READER_ANDROID
+// 旧版 C++ 分页/JSON 解析仅桌面 CLI 与 typesetter_test 使用，Android 走 Kotlin 排版引擎。
+#include "json_parser.h"
 #include "typesetter.h"
+#endif
 
 #include <algorithm>
 #include <cstdlib>
@@ -19,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -188,6 +192,7 @@ const char* reader_parse_meta(const char* path) {
     return dupString(jb.str());
 }
 
+#ifndef READER_ANDROID
 const char* reader_chapter_text(const char* path, int index) {
     if (path == nullptr || path[0] == '\0' || index < 0) {
         return errorJson("invalid argument");
@@ -203,7 +208,7 @@ const char* reader_chapter_text(const char* path, int index) {
         return errorJson("chapter index out of range");
     }
 
-    const std::u32string& text = parser->chapterText(static_cast<size_t>(index));
+    const std::u32string_view text = parser->chapterView(static_cast<size_t>(index));
     const std::string textUtf8 = reader::u32ToUtf8(text);
 
     reader::JsonBuilder jb;
@@ -213,6 +218,7 @@ const char* reader_chapter_text(const char* path, int index) {
         .endObject();
     return dupString(jb.str());
 }
+#endif  // !READER_ANDROID
 
 int reader_chapter_cps(const char* path, int index, int32_t* out, int capacity) {
     if (path == nullptr || path[0] == '\0' || index < 0 || capacity < 0) {
@@ -226,7 +232,7 @@ int reader_chapter_cps(const char* path, int index, int32_t* out, int capacity) 
     if (static_cast<size_t>(index) >= chapters.size()) {
         return -1;
     }
-    const std::u32string& text = parser->chapterText(static_cast<size_t>(index));
+    const std::u32string_view text = parser->chapterView(static_cast<size_t>(index));
     const int n = static_cast<int>(text.size());
     if (n > capacity || (n > 0 && out == nullptr)) {
         return n;  // 缓冲区不足，调用方按返回值重新分配后重试
@@ -237,6 +243,7 @@ int reader_chapter_cps(const char* path, int index, int32_t* out, int capacity) 
     return n;
 }
 
+#ifndef READER_ANDROID
 const char* reader_paginate(const char* chapterJson, const char* configJson) {
     if (chapterJson == nullptr || configJson == nullptr) {
         return errorJson("null argument");
@@ -299,6 +306,7 @@ const char* reader_paginate(const char* chapterJson, const char* configJson) {
     jb.endObject();
     return dupString(jb.str());
 }
+#endif  // !READER_ANDROID
 
 const char* reader_search_book_page(
         const char* path, const char* keyword,
@@ -342,21 +350,21 @@ const char* reader_search_book_page(
     // 逐章取文匹配，本批命中上限后立即退出；游标停在最后一条命之后的码点位置，
     // 下一批携 cursor 续扫，保证不重不漏且不会一次性分配全部结果。
     for (size_t ci = firstChapter; ci < chapters.size() && matchCount < limit; ++ci) {
-        const std::u32string& text = parser->chapterText(ci);
+        const std::u32string_view text = parser->chapterView(ci);
         const size_t baseOffset = chapters[ci].charOffset;
         size_t searchFrom = (ci == firstChapter && startCharOffset > 0)
             ? std::min(startCharOffset, text.size())
             : 0;
         while (searchFrom <= text.size()) {
             const size_t pos = text.find(needle, searchFrom);
-            if (pos == std::u32string::npos) {
+            if (pos == std::u32string_view::npos) {
                 break;
             }
 
-            // 构造上下文（码点层面切窗）。
+            // 构造上下文（码点层面切窗，零拷贝视图）。
             const size_t ctxBegin = (pos > CONTEXT_BEFORE) ? (pos - CONTEXT_BEFORE) : 0;
             const size_t ctxEnd = std::min(text.size(), pos + needle.size() + CONTEXT_AFTER);
-            std::u32string ctxU32 = text.substr(ctxBegin, ctxEnd - ctxBegin);
+            std::u32string_view ctxU32 = text.substr(ctxBegin, ctxEnd - ctxBegin);
             // 连续空白（含换行/制表符/全角空格以外的半角空格）压成单空格，
             // 避免原文连续空行在上下文里堆出多个空格与控制字符。
             std::u32string ctxCompact;
@@ -416,9 +424,11 @@ const char* reader_search_book_page(
     return dupString(jb.str());
 }
 
+#ifndef READER_ANDROID
 const char* reader_search_book(const char* path, const char* keyword) {
     return reader_search_book_page(path, keyword, 0, 0, 200);
 }
+#endif  // !READER_ANDROID
 
 void reader_release_cache(void) {
     std::lock_guard<std::mutex> lock(g_parserMutex);

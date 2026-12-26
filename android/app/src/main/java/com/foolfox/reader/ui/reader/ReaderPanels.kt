@@ -144,7 +144,7 @@ fun DirectoryPanel(chapters: List<ChapterInfo>, current: Int, onSelect: (Int) ->
     // 打开目录时把当前章滚到列表顶部（仿 anyview）：用 listState 做一次性定位。
     val listState = rememberLazyListState()
     LaunchedEffect(current) {
-        listState.animateScrollToItem(current.coerceAtLeast(0))
+        listState.scrollToItem(current.coerceAtLeast(0))
     }
     PanelShell("目录", onDismiss) {
         DraggableScrollbarBox(listState = listState, thumbColor = Color.White) {

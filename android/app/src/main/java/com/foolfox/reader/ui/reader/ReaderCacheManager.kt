@@ -1,6 +1,8 @@
 package com.foolfox.reader.ui.reader
 
 import com.foolfox.reader.data.FontRepository
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import java.lang.ref.WeakReference
 
 /**
@@ -25,5 +27,30 @@ object ReaderCacheManager {
     fun trimMemory() {
         FontRepository.trimMemory()
         activeVm.get()?.trimMemory()
+    }
+}
+
+/**
+ * 进程级进度写盘跟踪：记录所有尚未完成的进度落盘协程，
+ * 关闭应用 exitProcess 前同步等待（带超时），避免丢掉最后一次进度与已读时间。
+ */
+object ProgressFlushTracker {
+    private val lock = Any()
+    private val jobs = mutableSetOf<Job>()
+
+    fun track(job: Job) {
+        synchronized(lock) { jobs += job }
+        job.invokeOnCompletion { synchronized(lock) { jobs -= job } }
+    }
+
+    suspend fun awaitAll() {
+        val snapshot = synchronized(lock) { jobs.toList() }
+        for (job in snapshot) {
+            try {
+                job.join()
+            } catch (_: CancellationException) {
+                // 取消的写盘不算成功，但不阻塞退出
+            }
+        }
     }
 }

@@ -95,6 +95,23 @@ private val ViscousFluidEasing = Easing { t ->
     (VISCOUS_FLUID_NORMALIZE * viscousFluidRaw(t)).coerceIn(0f, 1f)
 }
 
+/**
+ * 翻页动画状态集中放置：每帧变化的 [progress] 与 [dragProgress] 只由 TurnCanvas 订阅，
+ * ReaderScreen 顶层仅订阅 dir/pages，避免 560ms 动画期间整屏反复重组。
+ */
+private class TurnState {
+    /** 0 静止；1 下一页；-1 上一页。 */
+    var dir by mutableIntStateOf(0)
+    /** 1 点击动画；2 跟手拖动。 */
+    var phase by mutableIntStateOf(0)
+    var dragProgress by mutableFloatStateOf(0f)
+    var pages by mutableStateOf<Pair<RenderedPage, RenderedPage>?>(null)
+    val progress = Animatable(0f)
+    var job by mutableStateOf<kotlinx.coroutines.Job?>(null)
+    var pending by mutableStateOf(false)
+    var crossChapter by mutableStateOf(false)
+}
+
 /** 阅读页：仿 Anyview 五分区点击立即切页（无动画）+ 底部信息栏 + 设置菜单。 */
 @Composable
 fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
@@ -160,19 +177,8 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
     val config = LocalConfiguration.current
     val viewWpx = with(density) { config.screenWidthDp.dp.toPx().toInt() }
 
-    // —— 翻页动画 / 拖动状态 ——
-    // turnDir: 0 静止；1 下一页；-1 上一页。turnPhase: 1 点击动画；2 跟手拖动。
-    var turnDir by remember { mutableIntStateOf(0) }
-    var turnPhase by remember { mutableIntStateOf(0) }
-    var dragProgress by remember { mutableFloatStateOf(0f) }
-    // 翻页期间展示的两页数据；两页直接走与静止页相同的硬件加速 Canvas，
-    // 避免离屏软件 Canvas 对部分自定义字体（如 PingFang Heavy）回退默认字体。
-    var turnPages by remember { mutableStateOf<Pair<RenderedPage, RenderedPage>?>(null) }
-    val turnProgress = remember { Animatable(0f) }
-    var turnJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
-    var turnPending by remember { mutableStateOf(false) }
-    // 本次翻页是否跨章（跨章拖动松手需原子提交预排好的相邻章页列表）
-    var turnCrossChapter by remember { mutableStateOf(false) }
+    // —— 翻页动画 / 拖动状态（每帧进度由 TurnCanvas 内部订阅） ——
+    val turn = remember { TurnState() }
 
     val bgColor = theme.background
     val fgColor = theme.foreground
@@ -195,7 +201,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
             ?: result.firstOrNull()
     }
 
-    /** 当前页是否存在同章内的目标页（跨章不允许平移预渲染，交给 VM 直接切）。 */
+    /** 当前页是否存在同章内的目标页（跨章走相邻章预排缓存与 VM 目标解析）。 */
     fun hasTarget(dir: Int): Boolean {
         // 直接读 VM 当前值，避免快速连点时快照未重组导致目标页判断错误
         val target = vm.pageIndex.value + dir
@@ -207,7 +213,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
      * targetOverride 用于跨章动画传入预取的相邻章目标页。
      */
     fun beginTurn(dir: Int, phase: Int, targetOverride: RenderedPage? = null): Boolean {
-        if (turnDir != 0) return false
+        if (turn.dir != 0) return false
         if (targetOverride != null && !vm.isPendingTurnValid(dir)) return false
         val ps = vm.pages.value
         val idx = vm.pageIndex.value
@@ -217,29 +223,29 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
         if (cur.startCharOffset == target.startCharOffset &&
             cur.endCharOffset == target.endCharOffset
         ) return false
-        turnPages = cur to target
-        turnDir = dir
-        turnPhase = phase
-        dragProgress = 0f
-        turnCrossChapter = targetOverride != null
+        turn.pages = cur to target
+        turn.dir = dir
+        turn.phase = phase
+        turn.dragProgress = 0f
+        turn.crossChapter = targetOverride != null
         return true
     }
 
     /** 翻页结束清理：解除两页引用，恢复普通正文绘制。 */
     fun endTurn() {
-        turnPages = null
-        turnDir = 0
-        turnPhase = 0
-        dragProgress = 0f
-        turnPending = false
-        turnCrossChapter = false
+        turn.pages = null
+        turn.dir = 0
+        turn.phase = 0
+        turn.dragProgress = 0f
+        turn.pending = false
+        turn.crossChapter = false
     }
 
     /** 跨章点击动画：与章内同一条 560ms 曲线，结束后原子提交预排好的目标章页列表。 */
     fun playCrossTurn(dir: Int) {
-        turnJob = scope.launch {
-            turnProgress.snapTo(0f)
-            turnProgress.animateTo(1f, animationSpec = tween(560, easing = FastOutSlowInEasing))
+        turn.job = scope.launch {
+            turn.progress.snapTo(0f)
+            turn.progress.animateTo(1f, animationSpec = tween(560, easing = FastOutSlowInEasing))
             val committed = vm.commitTurnTarget(dir)
             endTurn()
             if (!committed) {
@@ -250,21 +256,21 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
 
     /**
      * 点击翻页：同章内做 560ms 两页平移动画；跨章优先命中后台预排缓存并播同一动画，
-     * 未命中仅短等 150ms，超时/失败则降级为直接切页。
+     * 未命中最多等待 350ms，超时/失败则降级为直接切页。
      * 动画中再次点击：先把当前动画立即提交到目标页，再发起新的翻页，不吞操作。
      */
     fun tapTurn(dir: Int) {
-        if (turnDir != 0) {
+        if (turn.dir != 0) {
             // 结束当前动画：跨章必须先原子提交预取目标，否则 vm.nextPage() 只会启动
             // 异步 loadChapter，与本次点击的 prepareTurnTarget 争用导致「首页停一下」
-            turnJob?.cancel()
-            val pendingDir = turnDir
+            turn.job?.cancel()
+            val pendingDir = turn.dir
             endTurn()
             if (!vm.commitTurnTarget(pendingDir)) {
                 if (pendingDir > 0) vm.nextPage() else vm.prevPage()
             }
-        } else if (turnPending) {
-            turnJob?.cancel()
+        } else if (turn.pending) {
+            turn.job?.cancel()
             endTurn()
             vm.cancelPendingTurn()
         }
@@ -273,33 +279,33 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                 if (dir > 0) vm.nextPage() else vm.prevPage()
                 return
             }
-            turnJob = scope.launch {
-                turnProgress.snapTo(0f)
-                turnProgress.animateTo(1f, animationSpec = tween(560, easing = FastOutSlowInEasing))
-                val d = turnDir
+            turn.job = scope.launch {
+                turn.progress.snapTo(0f)
+                turn.progress.animateTo(1f, animationSpec = tween(560, easing = FastOutSlowInEasing))
+                val d = turn.dir
                 endTurn()
                 if (d > 0) vm.nextPage() else vm.prevPage()
             }
             return
         }
-        // 跨章：优先命中后台预排缓存（零等待与章内同构）；未命中仅短等 150ms
+        // 跨章：优先命中后台预排缓存（零等待与章内同构）；未命中短等 350ms
         val instantTarget = vm.resolveAdjacentTurn(dir)
         if (instantTarget != null && beginTurn(dir, 1, instantTarget)) {
             playCrossTurn(dir)
             return
         }
-        turnPending = true
-        turnJob = scope.launch {
+        turn.pending = true
+        turn.job = scope.launch {
             val target = try {
-                kotlinx.coroutines.withTimeoutOrNull(150L) { vm.prepareTurnTarget(dir) }
+                kotlinx.coroutines.withTimeoutOrNull(350L) { vm.prepareTurnTarget(dir) }
             } catch (e: Exception) {
                 null
             }
             if (target != null && beginTurn(dir, 1, target)) {
-                turnPending = false
+                turn.pending = false
                 playCrossTurn(dir)
             } else {
-                turnPending = false
+                turn.pending = false
                 vm.cancelPendingTurn()
                 if (dir > 0) vm.nextPage() else vm.prevPage()
             }
@@ -308,29 +314,29 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
 
     /** 拖动结束：按位移/速度决定翻页或回弹。 */
     fun finishDrag(velocityX: Float) {
-        if (turnDir == 0) return
-        val p = dragProgress
+        if (turn.dir == 0) return
+        val p = turn.dragProgress
         val fastFling = abs(velocityX) > 600f
-        val commit = p > 0.5f || (fastFling && ((velocityX < 0 && turnDir > 0) || (velocityX > 0 && turnDir < 0)))
-        val d = turnDir
+        val commit = p > 0.5f || (fastFling && ((velocityX < 0 && turn.dir > 0) || (velocityX > 0 && turn.dir < 0)))
+        val d = turn.dir
         // 对齐 AnyView PaperWidget.i()：时长按剩余距离线性计算（约 1 页/秒），
         // 极短距离加 120ms 下限；曲线与 Scroller 默认 ViscousFluid 一致。
-        // 同时将 turnPhase 切回 1，让画面读取 turnProgress 而不是冻结的 dragProgress。
+        // 同时将 turn.phase 切回 1，让画面读取 turn.progress 而不是冻结的 dragProgress。
         val remaining = if (commit) 1f - p else p
         val duration = (remaining * 1000f).toInt().coerceAtLeast(120)
-        turnJob = scope.launch {
-            turnPhase = 1
-            turnProgress.snapTo(p)
+        turn.job = scope.launch {
+            turn.phase = 1
+            turn.progress.snapTo(p)
             if (commit) {
-                turnProgress.animateTo(1f, animationSpec = tween(duration, easing = ViscousFluidEasing))
-                val cross = turnCrossChapter
+                turn.progress.animateTo(1f, animationSpec = tween(duration, easing = ViscousFluidEasing))
+                val cross = turn.crossChapter
                 val committed = if (cross) vm.commitTurnTarget(d) else false
                 endTurn()
                 if (!cross || !committed) {
                     if (d > 0) vm.nextPage() else vm.prevPage()
                 }
             } else {
-                turnProgress.animateTo(0f, animationSpec = tween(duration, easing = ViscousFluidEasing))
+                turn.progress.animateTo(0f, animationSpec = tween(duration, easing = ViscousFluidEasing))
                 endTurn()
             }
         }
@@ -358,8 +364,8 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
 
     /** 长按连翻：无动画直切（560ms 平移动画跟不上 70~200ms 的加速节奏），先取消进行中的动画。 */
     fun volumeFast(dir: Int) {
-        if (turnDir != 0 || turnPending) {
-            turnJob?.cancel()
+        if (turn.dir != 0 || turn.pending) {
+            turn.job?.cancel()
             endTurn()
             vm.cancelPendingTurn()
         }
@@ -368,6 +374,9 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
         val atEnd = vm.pageIndex.value >= vm.pages.value.lastIndex &&
                 vm.chapterIndex.value >= vm.chapters.value.lastIndex
         if ((dir < 0 && atStart) || (dir > 0 && atEnd)) return
+        // 长按跨过章边界时优先命中预排缓存同步提交，避免异步读章/排版导致连翻停顿
+        val atEdge = if (dir > 0) vm.pageIndex.value >= vm.pages.value.lastIndex else vm.pageIndex.value <= 0
+        if (atEdge && vm.resolveAdjacentTurn(dir) != null && vm.commitTurnTarget(dir)) return
         if (dir > 0) vm.nextPage() else vm.prevPage()
     }
 
@@ -377,6 +386,10 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
+                Lifecycle.Event.ON_RESUME -> {
+                    // 低内存回收过相邻章预排缓存时，回前台补排前后相邻章，保证首次跨章仍有动画
+                    vm.rebuildAdjacentIfNeeded()
+                }
                 Lifecycle.Event.ON_PAUSE -> {
                     // A3：长按音量键切后台时可能收不到 onKeyUp，必须主动停止连翻，避免后台持续排版耗电
                     ReaderKeyController.reset()
@@ -458,7 +471,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                             if (dragging) {
                                 // 位移→进度，跟手平移；左滑 dxTotal<0 对应 dir=1
                                 val wpx = viewWpx.coerceAtLeast(1)
-                                dragProgress = (abs(dxTotal) / wpx).coerceIn(0f, 1f)
+                                turn.dragProgress = (abs(dxTotal) / wpx).coerceIn(0f, 1f)
                                 change.consume()
                                 consumed = true
                             }
@@ -490,15 +503,14 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
             val h = maxHeight
             LaunchedEffect(h) { vm.setContentHeight(h.value) }
 
-            val tp = turnPages
-            if (turnDir != 0 && tp != null) {
-                // 翻页/拖动中：两页硬件加速图层纯横向平移，无暗化与阴影
-                val prog = if (turnPhase == 2) dragProgress else turnProgress.value
+            val tp = turn.pages
+            if (turn.dir != 0 && tp != null) {
+                // 翻页/拖动中：两页硬件加速图层纯横向平移；进度由 TurnCanvas 内部订阅，
+                // 每帧只重组 TurnCanvas，不牵动 ReaderScreen 整屏
                 TurnCanvas(
+                    turn = turn,
                     cur = tp.first,
                     tgt = tp.second,
-                    dir = turnDir,
-                    progress = prog,
                     widthPx = viewWpx,
                     fgColor = fgColor,
                     fontSize = fontSize,
@@ -821,10 +833,9 @@ private fun buildPageStyle(
  */
 @Composable
 private fun TurnCanvas(
+    turn: TurnState,
     cur: RenderedPage,
     tgt: RenderedPage,
-    dir: Int,
-    progress: Float,
     widthPx: Int,
     fgColor: Color,
     fontSize: Float,
@@ -835,8 +846,10 @@ private fun TurnCanvas(
     bold: Boolean,
     bgColor: Color,
 ) {
-    val p = progress.coerceIn(0f, 1f)
+    // 每帧状态读取限定在此 Composable 内：PageBody content 由 remember 固定，仅更新 translationX
+    val p = (if (turn.phase == 2) turn.dragProgress else turn.progress.value).coerceIn(0f, 1f)
     val w = widthPx.toFloat()
+    val dir = turn.dir
     val curX: Float
     val tgtX: Float
     if (dir > 0) {
@@ -943,9 +956,12 @@ internal fun PageBody(
                 if (line.isParagraphEnd && line.gap == 0f) {
                     native.drawText(line.text, x, baseline, p)
                 } else {
-                    for (k in m.chars.indices) {
-                        native.drawText(m.chars[k], x, baseline, p)
-                        x += m.widths[k] + line.gap
+                    val widths = m.widths
+                    val cps = m.cps
+                    val from = m.start
+                    for (k in widths.indices) {
+                        native.drawText(Typesetter.charString(cps[from + k]), x, baseline, p)
+                        x += widths[k] + line.gap
                     }
                 }
             }
