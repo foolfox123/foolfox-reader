@@ -6,4 +6,5 @@
     <color name="reading_fg">#000000</color>
     <color name="menu_bg">#333333</color>
     <color name="toc_highlight">#FFF3CD</color>
+    <color name="shelf_status_bar">#7D5532</color>
 </resources>

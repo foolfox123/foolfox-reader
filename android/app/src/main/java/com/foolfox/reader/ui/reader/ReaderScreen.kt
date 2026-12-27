@@ -1,5 +1,6 @@
 package com.foolfox.reader.ui.reader
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.graphics.Paint
@@ -7,6 +8,7 @@ import android.graphics.Typeface
 import android.provider.AlarmClock
 import android.view.ViewConfiguration
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.Easing
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -24,6 +26,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.systemGestures
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -47,6 +51,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.foundation.gestures.awaitEachGesture
@@ -60,15 +65,18 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.core.view.WindowCompat
 import com.foolfox.reader.data.BookEntity
 import com.foolfox.reader.data.FontRepository
 import com.foolfox.reader.ui.shelf.ShelfAuthGate
+import com.foolfox.reader.ui.theme.ShelfStatusBarColor
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -93,6 +101,14 @@ private val VISCOUS_FLUID_NORMALIZE = 1.0f / viscousFluidRaw(1.0f)
 /** 与 Android Scroller 默认插值器一致的缓动，AnyView 拖动松手即走此曲线。 */
 private val ViscousFluidEasing = Easing { t ->
     (VISCOUS_FLUID_NORMALIZE * viscousFluidRaw(t)).coerceIn(0f, 1f)
+}
+
+/** 按加权亮度判断状态栏该用深色图标（浅底）还是浅色图标（深底）。 */
+private fun Color.isLightBackground(): Boolean {
+    val r = (red * 255f).toInt()
+    val g = (green * 255f).toInt()
+    val b = (blue * 255f).toInt()
+    return (0.299f * r + 0.587f * g + 0.114f * b) / 255f > 0.62f
 }
 
 /**
@@ -182,6 +198,30 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
 
     val bgColor = theme.background
     val fgColor = theme.foreground
+
+    // 状态栏跟随当前阅读主题：深色底用浅色图标、浅色底用深色图标；
+    // 菜单/面板/统计打开时顶部栏为 #333333，状态栏同步，退出阅读页恢复书架木色。
+    val statusBarColor = if (menuVisible || panel != null || searchVisible || statsVisible) {
+        Color(0xFF333333)
+    } else {
+        bgColor
+    }
+    DisposableEffect(statusBarColor) {
+        val window = (context as Activity).window
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        window.statusBarColor = statusBarColor.toArgb()
+        controller.isAppearanceLightStatusBars = statusBarColor.isLightBackground()
+        onDispose {
+            window.statusBarColor = ShelfStatusBarColor.toArgb()
+            controller.isAppearanceLightStatusBars = false
+        }
+    }
+
+    // 系统手势区（底部上滑切后台、左右边缘返回）：从这些区域起手的手势交给系统，不触发翻页
+    val gestureInsets = WindowInsets.systemGestures
+    val leftGesturePx = gestureInsets.getLeft(density, LayoutDirection.Ltr)
+    val rightGesturePx = gestureInsets.getRight(density, LayoutDirection.Ltr)
+    val bottomGesturePx = gestureInsets.getBottom(density)
 
     val page = pages.getOrNull(pageIndex)
 
@@ -436,18 +476,52 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
         panel = ReaderPanel.FONT_SELECT
     }
 
+    // 关闭设置子面板：恢复进入面板前的预览快照，与面板「取消」箭头行为一致
+    fun cancelPanel() {
+        when (panel) {
+            ReaderPanel.MORE -> {
+                leftMargin = marginBeforePanel
+                lineSpacingExtra = spacingBeforePanel
+            }
+            ReaderPanel.THEME -> theme = themeBeforePanel
+            ReaderPanel.FONT -> fontSize = fontSizeBeforePanel
+            ReaderPanel.FONT_SELECT -> {
+                fontItem = fontItemBeforePanel
+                boldPreview = fontBold
+            }
+            ReaderPanel.JUMP, ReaderPanel.DIRECTORY, null -> Unit
+        }
+        panel = null
+    }
+
+    // 阅读页接管系统返回手势/返回键：从最上层依次关闭浮层，纯阅读态回书架（不再直接退出应用）
+    BackHandler {
+        when {
+            statsVisible -> statsVisible = false
+            panel != null -> cancelPanel()
+            searchVisible -> { vm.cancelSearch(); searchVisible = false }
+            menuVisible -> menuVisible = false
+            else -> onBack()
+        }
+    }
+
     Box(modifier = Modifier.fillMaxSize().background(bgColor)) {
         // 正文：五分区点击翻页 + 左右拖动跟手翻页；翻页时平移两页硬件加速图层。
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
-                .pointerInput(Unit) {
+                .pointerInput(leftGesturePx, rightGesturePx, bottomGesturePx) {
                     val touchSlop = ViewConfiguration.get(context).scaledTouchSlop.toFloat()
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
+                        // 从系统手势区起手（底部上滑切后台 / 左右边缘返回）整次手势不参与翻页
+                        val fromSystemGesture = (leftGesturePx > 0f && down.position.x <= leftGesturePx) ||
+                            (rightGesturePx > 0f && down.position.x >= size.width - rightGesturePx) ||
+                            (bottomGesturePx > 0f && down.position.y >= size.height - bottomGesturePx)
                         var dxTotal = 0f
                         var dragging = false
                         var lastX = down.position.x
+                        var lastY = down.position.y
                         var lastTime = down.uptimeMillis
                         var velocityX = 0f
                         var consumed = false
@@ -460,7 +534,9 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                             velocityX = (change.position.x - lastX) * 1000f / dt
                             dxTotal = change.position.x - down.position.x
                             lastX = change.position.x
+                            lastY = change.position.y
                             lastTime = now
+                            if (fromSystemGesture) continue
                             if (!dragging && abs(dxTotal) > touchSlop) {
                                 // 判定为水平拖动：按方向发起翻页（左滑=下一页，右滑=上一页）
                                 // 章内无目标页时，若相邻章预排缓存命中则允许跨章拖动，与章内同曲线
@@ -476,22 +552,24 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                                 consumed = true
                             }
                         }
-                        if (dragging) {
-                            finishDrag(velocityX)
-                        } else if (!consumed) {
-                            // 未发生拖动：按五分区处理点击
-                            val side = minOf(size.width, size.height) / 2f
-                            val cx = (size.width - side) / 2f
-                            // 菜单区中心落在屏高 44%（原为 40%）：菜单区=[cy, cy+side]，中心=cy+side/2
-                            val cy = size.height * 0.44f - side / 2f
-                            val x = down.position.x
-                            val y = down.position.y
-                            when {
-                                x < cx -> tapTurn(-1)
-                                y < cy && x < cx + side -> tapTurn(-1)
-                                x >= cx + side -> tapTurn(1)
-                                y >= cy + side && x > cx -> tapTurn(1)
-                                else -> menuVisible = true
+                        when {
+                            fromSystemGesture -> Unit
+                            dragging -> finishDrag(velocityX)
+                            // 未发生拖动且非明显纵向滑动：按五分区处理点击
+                            !consumed && abs(lastY - down.position.y) < touchSlop * 2f -> {
+                                val side = minOf(size.width, size.height) / 2f
+                                val cx = (size.width - side) / 2f
+                                // 菜单区中心落在屏高 44%（原为 40%）：菜单区=[cy, cy+side]，中心=cy+side/2
+                                val cy = size.height * 0.44f - side / 2f
+                                val x = down.position.x
+                                val y = down.position.y
+                                when {
+                                    x < cx -> tapTurn(-1)
+                                    y < cy && x < cx + side -> tapTurn(-1)
+                                    x >= cx + side -> tapTurn(1)
+                                    y >= cy + side && x > cx -> tapTurn(1)
+                                    else -> menuVisible = true
+                                }
                             }
                         }
                     }
@@ -578,7 +656,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     chapters = chapters,
                     current = chapterIndex,
                     onSelect = { vm.jumpToChapter(it); panel = null },
-                    onDismiss = { panel = null },
+                    onDismiss = { cancelPanel() },
                 )
                 ReaderPanel.JUMP -> JumpPanel(
                     chapters = chapters,
@@ -593,7 +671,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     extraLeftDp = vm.contentLeftOffsetDp,
                     onPreview = { vm.previewChapterPage(it) },
                     onSelect = { vm.jumpToChapter(it); panel = null },
-                    onCancel = { panel = null },
+                    onCancel = { cancelPanel() },
                     onSearch = { panel = null; searchVisible = true },
                 )
                 ReaderPanel.MORE -> MoreSettingsPanel(
@@ -637,11 +715,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                         ReaderPrefs.saveLayout(context, fontSize, lineSpacingExtra, leftMargin)
                         panel = null
                     }, // 点正文预览区确认，保留边距/行距并重排
-                    onCancel = {
-                        leftMargin = marginBeforePanel
-                        lineSpacingExtra = spacingBeforePanel
-                        panel = null
-                    }, // 点返回恢复原边距/行距；音量键翻页开关不受影响
+                    onCancel = { cancelPanel() }, // 点返回恢复原边距/行距；音量键翻页开关不受影响
                     onSearch = { panel = null; searchVisible = true },
                 )
                 ReaderPanel.THEME -> ThemePanel(
@@ -656,7 +730,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     extraLeftDp = vm.contentLeftOffsetDp,
                     onSelect = { picked -> theme = picked }, // 点色块只实时预览，不关闭面板
                     onConfirm = { ReaderPrefs.saveTheme(context, theme); panel = null }, // 点正文预览区确认，保留当前主题
-                    onCancel = { theme = themeBeforePanel; panel = null }, // 点返回箭头取消，恢复原主题
+                    onCancel = { cancelPanel() }, // 点返回箭头取消，恢复原主题
                     onSearch = { panel = null; searchVisible = true },
                 )
                 ReaderPanel.FONT -> FontPanel(
@@ -674,7 +748,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                         ReaderPrefs.saveLayout(context, fontSize, lineSpacingExtra, leftMargin)
                         panel = null
                     },  // 点正文预览区确认，保留字号并重排
-                    onCancel = { fontSize = fontSizeBeforePanel; panel = null }, // 点返回恢复原字号
+                    onCancel = { cancelPanel() }, // 点返回恢复原字号
                     onSearch = { panel = null; searchVisible = true },
                 )
                 ReaderPanel.FONT_SELECT -> FontSelectPanel(
@@ -699,11 +773,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                         ReaderPrefs.saveFontBold(context, fontBold)
                         panel = null
                     },
-                    onCancel = {
-                        fontItem = fontItemBeforePanel
-                        boldPreview = fontBold
-                        panel = null
-                    }, // 点返回恢复原字体与加粗态
+                    onCancel = { cancelPanel() }, // 点返回恢复原字体与加粗态
                     onSearch = { panel = null; searchVisible = true },
                 )
             }
