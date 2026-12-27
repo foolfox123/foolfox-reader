@@ -61,8 +61,8 @@ class ReaderViewModel(
     private val context: Context,
     private val book: BookEntity,
     initialFontSize: Float = 20f,
-    initialLineSpacing: Float = 0f,
-    initialMargin: Float = 24f,
+    initialLineSpacing: Float = 25f,
+    initialMargin: Float = 25f,
     initialFontItem: FontRepository.FontItem = FontRepository.FontItem("系统默认", null),
     initialBold: Boolean = false,
 ) : ViewModel() {
@@ -217,18 +217,8 @@ class ReaderViewModel(
         if (kotlin.math.abs(newAvail - layoutParams.availHeight) < 0.5f) return
         contentHeightDp = dp
         layoutParams = layoutParams.copy(availHeight = newAvail)
-        // 启动期只更新排版高度，由 loadBook 完成后按最终高度排版，避免与章节列表初始化竞态
-        if (_chapters.value.isEmpty()) return
-        val offset = _pages.value.getOrNull(_pageIndex.value)?.startCharOffset ?: 0L
-        launchChapterLoad {
-            val idx = _chapterIndex.value
-            val chapter = lruGet(idx)
-            if (chapter != null) {
-                applyTypeset(idx, chapter, offset)
-            } else {
-                loadChapter(idx, offset)
-            }
-        }
+        // relayoutCurrent 内含启动期空章节保护，由 loadBook 完成后按最终高度排版
+        relayoutCurrent()
     }
 
     /** 用给定参数重排缓存的当前章，排到覆盖 anchor 的那一页即停（同步供面板拖动预览）。 */
@@ -657,6 +647,7 @@ class ReaderViewModel(
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Int, List<RenderedPage>>?): Boolean = size > 3
     }
     private val adjacentInFlight = HashSet<Int>()
+    private val adjacentJobs = HashSet<Job>()
     private var adjacentSignature: TypesetSignature? = null
 
     private fun currentTypesetSignature(): TypesetSignature = TypesetSignature(
@@ -671,10 +662,12 @@ class ReaderViewModel(
         fontScale = fontScale,
     )
 
-    /** 返回 true 表示签名未变、缓存可复用；参数变化时清空旧预排页并返回 false。 */
+    /** 返回 true 表示签名未变、缓存可复用；参数变化时取消旧预排、清空缓存并返回 false。 */
     private fun checkAdjacentSignature(sig: TypesetSignature): Boolean {
         if (adjacentSignature == sig) return true
         adjacentSignature = sig
+        adjacentJobs.forEach { it.cancel() }
+        adjacentJobs.clear()
         adjacentPages.clear()
         adjacentInFlight.clear()
         return false
@@ -685,35 +678,53 @@ class ReaderViewModel(
         val sig = currentTypesetSignature()
         for (idx in listOf(center - 1, center + 1)) {
             if (idx !in _chapters.value.indices) continue
-            val shouldLaunch = synchronized(adjacentLock) {
+            val started = synchronized(adjacentLock) {
                 checkAdjacentSignature(sig)
-                !adjacentPages.containsKey(idx) && adjacentInFlight.add(idx)
-            }
-            if (!shouldLaunch) continue
-            viewModelScope.launch(Dispatchers.Default) {
-                try {
-                    val chapter = withContext(Dispatchers.IO) { readChapter(idx) } ?: return@launch
-                    if (currentTypesetSignature() != sig) return@launch
-                    val rendered = doTypeset(
-                        cps = chapter.cps,
-                        baseOffset = chapter.charOffset,
-                        fontSizeSp = sig.fontSize,
-                        lineSpacingExtraSp = (sig.lineHeight / sig.fontSize - 1f) * 100f,
-                        leftMarginDp = sig.leftMargin,
-                        fontItem = currentFontItem,
-                        availHeightDp = sig.availHeight,
-                        bold = sig.bold,
-                    )
-                    if (rendered.isNotEmpty()) {
-                        synchronized(adjacentLock) {
-                            if (adjacentSignature == sig) adjacentPages[idx] = rendered
+                if (adjacentPages.containsKey(idx) || !adjacentInFlight.add(idx)) {
+                    false
+                } else {
+                    viewModelScope.launch(Dispatchers.Default) {
+                        try {
+                            val chapter = withContext(Dispatchers.IO) { readChapter(idx) } ?: return@launch
+                            if (currentTypesetSignature() != sig) return@launch
+                            val rendered = doTypeset(
+                                cps = chapter.cps,
+                                baseOffset = chapter.charOffset,
+                                fontSizeSp = sig.fontSize,
+                                lineSpacingExtraSp = (sig.lineHeight / sig.fontSize - 1f) * 100f,
+                                leftMarginDp = sig.leftMargin,
+                                fontItem = currentFontItem,
+                                availHeightDp = sig.availHeight,
+                                bold = sig.bold,
+                            )
+                            if (rendered.isNotEmpty()) {
+                                synchronized(adjacentLock) {
+                                    if (adjacentSignature == sig) adjacentPages[idx] = rendered
+                                }
+                            }
+                        } finally {
+                            synchronized(adjacentLock) {
+                                // 仅当任务未被取消/换签名接管时清理，避免误删新预排的 inFlight 标记
+                                if (adjacentJobs.remove(coroutineContext[Job])) adjacentInFlight.remove(idx)
+                            }
                         }
-                    }
-                } finally {
-                    synchronized(adjacentLock) { adjacentInFlight.remove(idx) }
+                    }.also { adjacentJobs.add(it) }
+                    true
                 }
             }
+            if (!started) continue
         }
+    }
+
+    /** 切后台取消尚未完成的相邻章预排，避免后台无谓 CPU/耗电；回前台由 rebuildAdjacentIfNeeded 补排。 */
+    fun cancelAdjacentPreload() {
+        val jobs = synchronized(adjacentLock) {
+            adjacentJobs.toList().also {
+                adjacentJobs.clear()
+                adjacentInFlight.clear()
+            }
+        }
+        jobs.forEach { it.cancel() }
     }
 
     /** 回前台时若相邻章预排缓存已被低内存回收清空，重建当前章前后相邻章的预排页。 */
@@ -752,11 +763,13 @@ class ReaderViewModel(
 
     /** 清空相邻章预排缓存（切书、低内存或 ViewModel 销毁时调用）。 */
     fun clearAdjacentCache() {
-        synchronized(adjacentLock) {
+        val jobs = synchronized(adjacentLock) {
             adjacentPages.clear()
             adjacentInFlight.clear()
             adjacentSignature = null
+            adjacentJobs.toList().also { adjacentJobs.clear() }
         }
+        jobs.forEach { it.cancel() }
     }
 
     /**
@@ -789,11 +802,20 @@ class ReaderViewModel(
         }
     }
 
+    /** 全书阅读进度：按当前页末字偏移计算，末章末页强制 100%；底栏/跳转/书架/落盘共用。 */
     fun currentPercent(): Float {
-        val page = _pages.value.getOrNull(_pageIndex.value) ?: return 0f
-        // 与 ProgressEntity.charOffset 保持同口径：取当前页首字的全书绝对码点偏移
-        val absoluteOffset = page.startCharOffset.coerceAtLeast(0)
+        val pages = _pages.value
+        val page = pages.getOrNull(_pageIndex.value) ?: return 0f
+        if (_chapterIndex.value >= _chapters.value.lastIndex && _pageIndex.value >= pages.lastIndex) return 100f
+        val absoluteOffset = page.endCharOffset.coerceAtLeast(0)
         return (absoluteOffset.toFloat() / totalChars.toFloat() * 100f).coerceIn(0f, 100f)
+    }
+
+    /** 当前章按页数计算的进度百分比（0~100），随翻页变化，无需定时器。 */
+    fun currentChapterPercent(): Float {
+        val total = _pages.value.size
+        if (total <= 0) return 0f
+        return ((_pageIndex.value + 1).toFloat() / total.toFloat() * 100f).coerceIn(0f, 100f)
     }
 
     /** 取消正在进行的流式搜索，保留已收集的结果。 */

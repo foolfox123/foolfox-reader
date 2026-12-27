@@ -1,6 +1,8 @@
 package com.foolfox.reader.ui.reader
 
+import android.content.Context
 import android.graphics.Typeface
+import android.view.inputmethod.InputMethodManager
 import android.widget.Toast
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -12,6 +14,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -47,6 +50,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -57,6 +61,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -64,6 +69,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.SpanStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
@@ -135,6 +142,47 @@ private fun PanelShell(title: String, onDismiss: () -> Unit, content: @Composabl
     Column(modifier = Modifier.fillMaxSize().background(Color(0xFF333333))) {
         PanelTopBar(background = Color(0xFF333333), onBack = onDismiss, title = title)
         Box(modifier = Modifier.fillMaxSize().padding(16.dp).navigationBarsPadding()) { content() }
+    }
+}
+
+/**
+ * 跳转/更多设置/主题/字号/选择字体五个面板共用的上半屏正文预览区：
+ * 与正文同一套 PageBody 自绘引擎，配色由调用方传入，点按即确认。
+ */
+@Composable
+private fun ColumnScope.PreviewArea(
+    page: RenderedPage?,
+    theme: ReadingTheme,
+    fontSize: Float,
+    typeface: Typeface,
+    lineSpacingExtra: Float,
+    leftMargin: Float,
+    extraLeftDp: Float,
+    bold: Boolean,
+    onClick: () -> Unit,
+    showLoadingHint: Boolean = false,
+) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .weight(1f)
+            .background(theme.background)
+            .clickable(onClick = onClick),
+    ) {
+        if (page != null) {
+            PageBody(
+                lines = page.lines,
+                fgColor = theme.foreground,
+                fontSize = fontSize,
+                typeface = typeface,
+                lineSpacingExtra = lineSpacingExtra,
+                leftMargin = leftMargin,
+                extraLeftDp = extraLeftDp,
+                bold = bold,
+            )
+        } else if (showLoadingHint) {
+            Text("正在加载预览…", fontSize = fontSize.sp, color = Color.Gray, modifier = Modifier.padding(24.dp))
+        }
     }
 }
 
@@ -212,28 +260,18 @@ fun JumpPanel(
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
         // 上半屏：正文预览（与正文同一套自绘引擎、当前字体/字号/行距/边距）。点此区确认跳转。
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(theme.background)
-                .clickable { onSelect(liveTarget()) },
-        ) {
-            if (preview != null) {
-                PageBody(
-                    lines = preview!!.lines,
-                    fgColor = theme.foreground,
-                    fontSize = fontSize,
-                    typeface = typeface,
-                    lineSpacingExtra = lineSpacing,
-                    leftMargin = margin,
-                    extraLeftDp = extraLeftDp,
-                    bold = bold,
-                )
-            } else {
-                Text("正在加载预览…", fontSize = fontSize.sp, color = Color.Gray, modifier = Modifier.padding(24.dp))
-            }
-        }
+        PreviewArea(
+            page = preview,
+            theme = theme,
+            fontSize = fontSize,
+            typeface = typeface,
+            lineSpacingExtra = lineSpacing,
+            leftMargin = margin,
+            extraLeftDp = extraLeftDp,
+            bold = bold,
+            onClick = { onSelect(liveTarget()) },
+            showLoadingHint = true,
+        )
 
         // 底部面板：上一章 | 百分比 | 下一章
         Row(
@@ -287,7 +325,6 @@ fun JumpPanel(
                 onValueChange = { slider = it },
                 onValueChangeFinished = { committed = liveTarget() },
                 valueRange = 0f..maxIndex.toFloat(),
-                steps = maxOf(maxIndex - 1, 0),
                 colors = monoSliderColors(),
                 modifier = Modifier.weight(1f),
             )
@@ -346,26 +383,17 @@ fun MoreSettingsPanel(
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
         // 上半屏：正文实时预览（新引擎按当前参数重排），点击此区确认
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(theme.background)
-                .clickable { onConfirm() },
-        ) {
-            if (previewPage != null) {
-                PageBody(
-                    lines = previewPage.lines,
-                    fgColor = theme.foreground,
-                    fontSize = fontSize,
-                    typeface = typeface,
-                    lineSpacingExtra = lineSpacing,
-                    leftMargin = margin,
-                    extraLeftDp = extraLeftDp,
-                    bold = bold,
-                )
-            }
-        }
+        PreviewArea(
+            page = previewPage,
+            theme = theme,
+            fontSize = fontSize,
+            typeface = typeface,
+            lineSpacingExtra = lineSpacing,
+            leftMargin = margin,
+            extraLeftDp = extraLeftDp,
+            bold = bold,
+            onClick = onConfirm,
+        )
 
         // 下半屏：深灰设置面板（固定 6 行，用 Column 避免 LazyColumn 测量与组合开销）
         Column(
@@ -429,26 +457,17 @@ fun ThemePanel(
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
         // 上半屏：正文实时预览，背景/文字跟随当前选中主题。点击此区确认选择。
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(selected.background)
-                .clickable { onConfirm() },
-        ) {
-            if (previewPage != null) {
-                PageBody(
-                    lines = previewPage.lines,
-                    fgColor = selected.foreground,
-                    fontSize = fontSize,
-                    typeface = typeface,
-                    lineSpacingExtra = lineSpacing,
-                    leftMargin = margin,
-                    extraLeftDp = extraLeftDp,
-                    bold = bold,
-                )
-            }
-        }
+        PreviewArea(
+            page = previewPage,
+            theme = selected,
+            fontSize = fontSize,
+            typeface = typeface,
+            lineSpacingExtra = lineSpacing,
+            leftMargin = margin,
+            extraLeftDp = extraLeftDp,
+            bold = bold,
+            onClick = onConfirm,
+        )
 
         // 下半屏：深灰底色块面板，每行 4 个
         Column(
@@ -541,10 +560,6 @@ private fun ThemeSwatch(theme: ReadingTheme, selected: Boolean, onClick: () -> U
 }
 
 /**
- * 字体页（仿 Anyview）：上半屏正文实时预览 + 底部深灰面板（小A — 滑块 — 大A）。
- * 交互：拖动滑块仅实时预览字号；点正文预览区确认；点左上返回箭头取消（恢复原字号）。
- */
-/**
  * 字体选择页（仿 Anyview，与主题面板同构）：
  * 上半屏正文实时预览（跟随当前预览字体/主题/字号/边距/行距/加粗），点此区确认；
  * 下半屏深灰面板列出「系统默认 + books/fonts 下的字体」，选中项显示 ✓；
@@ -574,26 +589,17 @@ fun FontSelectPanel(
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
         // 上半屏：正文实时预览，跟随当前预览字体/主题/字号/边距/行距（新引擎重排）。点击此区确认。
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(theme.background)
-                .clickable { onConfirm() },
-        ) {
-            if (previewPage != null) {
-                PageBody(
-                    lines = previewPage.lines,
-                    fgColor = theme.foreground,
-                    fontSize = fontSize,
-                    typeface = previewTypeface,
-                    lineSpacingExtra = lineSpacing,
-                    leftMargin = margin,
-                    extraLeftDp = extraLeftDp,
-                    bold = bold,
-                )
-            }
-        }
+        PreviewArea(
+            page = previewPage,
+            theme = theme,
+            fontSize = fontSize,
+            typeface = previewTypeface,
+            lineSpacingExtra = lineSpacing,
+            leftMargin = margin,
+            extraLeftDp = extraLeftDp,
+            bold = bold,
+            onClick = onConfirm,
+        )
 
         // 下半屏：深灰面板，字体列表（系统默认 + 自定义字体，超出可滚动）
         LazyColumn(
@@ -638,6 +644,10 @@ fun FontSelectPanel(
     }
 }
 
+/**
+ * 字体页（仿 Anyview）：上半屏正文实时预览 + 底部深灰面板（小A — 滑块 — 大A）。
+ * 交互：拖动滑块仅实时预览字号；点正文预览区确认；点左上返回箭头取消（恢复原字号）。
+ */
 @Composable
 fun FontPanel(
     theme: ReadingTheme,
@@ -662,26 +672,17 @@ fun FontPanel(
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
         // 上半屏：正文预览，跟随主题背景与当前字号（新引擎重排）。点击此区确认字号。
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .background(theme.background)
-                .clickable { onConfirm() },
-        ) {
-            if (previewPage != null) {
-                PageBody(
-                    lines = previewPage.lines,
-                    fgColor = theme.foreground,
-                    fontSize = fontSize,
-                    typeface = typeface,
-                    lineSpacingExtra = lineSpacing,
-                    leftMargin = margin,
-                    extraLeftDp = extraLeftDp,
-                    bold = bold,
-                )
-            }
-        }
+        PreviewArea(
+            page = previewPage,
+            theme = theme,
+            fontSize = fontSize,
+            typeface = typeface,
+            lineSpacingExtra = lineSpacing,
+            leftMargin = margin,
+            extraLeftDp = extraLeftDp,
+            bold = bold,
+            onClick = onConfirm,
+        )
 
         // 底部面板：A（小）— 滑块 — A（大）
         Row(
@@ -963,8 +964,31 @@ fun SearchPanel(
     onHitClick: (SearchHit) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val context = LocalContext.current
+    val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imm = remember(context) {
+        context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+    }
+    // 收起软键盘：输入法未打开时为空操作，无需预先检测；清焦点避免部分输入法自动重弹
+    fun hideIme() {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        if (view.windowToken != null) {
+            imm?.hideSoftInputFromWindow(view.windowToken, 0)
+        }
+    }
+    // 面板关闭（X / 系统返回 / 点结果跳转）时兜底收起，避免键盘残留到下一屏
+    DisposableEffect(Unit) {
+        onDispose { hideIme() }
+    }
+
     var text by remember { mutableStateOf(TextFieldValue("")) }
-    val doSearch = { onSearch(text.text) }
+    val doSearch = {
+        hideIme()
+        onSearch(text.text)
+    }
 
     // 与目录页一致的深灰底 + 白字配色：顶部深灰搜索栏 + 深灰底白字输入框 + 结果列表。
     Column(modifier = Modifier.fillMaxSize().background(Color(0xFF333333))) {

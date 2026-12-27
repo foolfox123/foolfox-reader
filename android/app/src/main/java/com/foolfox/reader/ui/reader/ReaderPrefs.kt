@@ -27,11 +27,12 @@ object ReaderPrefs {
 
     fun fontSize(context: Context): Float = sp(context).getFloat(KEY_FONT_SIZE, 20f)
 
-    /** 行距百分比（净空占字号比例）：0~100，默认 5。旧版本可能存过负值，读取时夹到 0。 */
+    /** 行距百分比（净空占字号比例）：0~100，默认 25。旧版本可能存过负值，读取时夹到 0。 */
     fun lineSpacing(context: Context): Float =
-        sp(context).getFloat(KEY_LINE_SPACING, 5f).coerceIn(0f, 100f)
+        sp(context).getFloat(KEY_LINE_SPACING, 25f).coerceIn(0f, 100f)
 
-    fun margin(context: Context): Float = sp(context).getFloat(KEY_MARGIN, 24f)
+    /** 左右边距（dp）：0~100，每 5 一档，默认 25。 */
+    fun margin(context: Context): Float = sp(context).getFloat(KEY_MARGIN, 25f)
 
     fun theme(context: Context): ReadingTheme {
         val saved = sp(context).getString(KEY_THEME, null)

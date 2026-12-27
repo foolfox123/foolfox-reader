@@ -21,8 +21,8 @@ android {
         applicationId = "com.foolfox.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 58
-        versionName = "1.0.56"
+        versionCode = 60
+        versionName = "1.0.58"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

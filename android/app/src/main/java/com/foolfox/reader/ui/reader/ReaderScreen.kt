@@ -16,8 +16,6 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -58,13 +56,13 @@ import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.unit.IntOffset
 import kotlin.math.abs
 import kotlin.math.exp
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -77,8 +75,6 @@ import com.foolfox.reader.data.BookEntity
 import com.foolfox.reader.data.FontRepository
 import com.foolfox.reader.ui.shelf.ShelfAuthGate
 import com.foolfox.reader.ui.theme.ShelfStatusBarColor
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 
 // —— 对齐 AnyView 横向平移松手动画：Android Scroller 默认 ViscousFluidInterpolator ——
@@ -206,12 +202,17 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
     } else {
         bgColor
     }
-    DisposableEffect(statusBarColor) {
+    LaunchedEffect(statusBarColor) {
         val window = (context as Activity).window
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         window.statusBarColor = statusBarColor.toArgb()
         controller.isAppearanceLightStatusBars = statusBarColor.isLightBackground()
+    }
+    // 只在退出阅读页（返回书架）时恢复书架木色，避免颜色切换时先写木色再写新色
+    DisposableEffect(Unit) {
         onDispose {
+            val window = (context as Activity).window
+            val controller = WindowCompat.getInsetsController(window, window.decorView)
             window.statusBarColor = ShelfStatusBarColor.toArgb()
             controller.isAppearanceLightStatusBars = false
         }
@@ -433,6 +434,7 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                 Lifecycle.Event.ON_PAUSE -> {
                     // A3：长按音量键切后台时可能收不到 onKeyUp，必须主动停止连翻，避免后台持续排版耗电
                     ReaderKeyController.reset()
+                    vm.cancelAdjacentPreload()
                     vm.flushProgress()
                 }
                 else -> Unit
@@ -525,8 +527,15 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                         var lastTime = down.uptimeMillis
                         var velocityX = 0f
                         var consumed = false
+                        var systemCancelled = false
                         while (true) {
                             val event = awaitPointerEvent(PointerEventPass.Main)
+                            // Compose 1.7 把系统 ACTION_CANCEL（通知栏/来电/边缘返回）映射为 Unknown，
+                            // 必须在 !pressed 判断之前捕获，避免退出循环后仍按抬手结算误翻页
+                            if (event.type == PointerEventType.Unknown) {
+                                systemCancelled = true
+                                break
+                            }
                             if (event.changes.all { !it.pressed }) break
                             val change = event.changes.firstOrNull() ?: break
                             val now = change.uptimeMillis
@@ -553,6 +562,13 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                             }
                         }
                         when {
+                            systemCancelled -> {
+                                // 跳过翻页结算并复位可能残留的跟手拖动/动画状态，避免下次点击误提交
+                                if (turn.dir != 0) {
+                                    turn.job?.cancel()
+                                    endTurn()
+                                }
+                            }
                             fromSystemGesture -> Unit
                             dragging -> finishDrag(velocityX)
                             // 未发生拖动且非明显纵向滑动：按五分区处理点击
@@ -575,7 +591,6 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     }
                 },
         ) {
-            val w = maxWidth
             // 用 Compose 实际内容区高度校正分页：菜单/面板是浮层，不占正文高度，
             // 底部只留信息栏高度，避免纯阅读态出现一块菜单大小的空白。
             val h = maxHeight
@@ -610,13 +625,13 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     leftMargin = leftMargin,
                     extraLeftDp = vm.contentLeftOffsetDp,
                     bold = fontBold,
-                    pageWidth = w,
                 )
             }
         }
 
-        // 底部信息栏：时钟/本次时长状态与定时器自带在其中，只重组这一行，不牵动正文 Canvas
+        // 底部信息栏：章节进度 / 本书进度 / 本次阅读时长，随翻页重组刷新，无定时器
         BottomInfoBar(
+            chapterPercent = vm.currentChapterPercent(),
             percent = vm.currentPercent(),
             color = fgColor,
             onStatsClick = { statsVisible = true },
@@ -689,7 +704,8 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                         volumeKeyTurn = it
                         ReaderPrefs.saveVolumeKey(context, it)
                     }, // 即时落盘；面板打开时仍由遮挡保护禁用音量键翻页
-                    onMarginChange = { leftMargin = it },
+                    // 左右边距每 5dp 一档：与行距同样在回调里圆整，不依赖 Slider 内部 steps 吸附
+                    onMarginChange = { leftMargin = (Math.round(it / 5f) * 5f).coerceIn(0f, 100f) },
                     // 行距每 5 一档：不依赖 Slider 内部 steps 吸附，把回调值圆整到最近的 5 的倍数
                     onLineSpacingChange = { lineSpacingExtra = (Math.round(it / 5f) * 5f).coerceIn(0f, 100f) },
                     onSelectFont = { openFontSelect() },
@@ -820,7 +836,6 @@ private fun PageContent(
     leftMargin: Float,
     extraLeftDp: Float,
     bold: Boolean,
-    pageWidth: Dp,
 ) {
     if (error != null && page == null) {
         Text("加载失败：$error", color = Color.Red, fontSize = 16.sp, modifier = Modifier.padding(24.dp))
@@ -1040,48 +1055,17 @@ internal fun PageBody(
 }
 
 /**
- * 底部信息栏：仿 Anyview —— 左 本次阅读时长（点按看详情）+ 进度百分比（两位小数）+ 当前时间。
- * 无背景、小字号、贴底，文字随主题色但降低对比度。
+ * 底部信息栏：本章进度（按页数）+ 本书进度（两位小数）+ 本次阅读时长（点按看详情）。
+ * 三项均随翻页/切章重组刷新，无定时器；无背景、小字号、贴底，文字随主题色但降低对比度。
  */
 @Composable
 private fun BottomInfoBar(
+    chapterPercent: Float,
     percent: Float,
     color: Color,
     onStatsClick: () -> Unit,
     modifier: Modifier,
 ) {
-    // 只在真正前台（RESUMED）时运行 60 秒定时器；切后台/锁屏自动取消，零唤醒
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var resumed by remember { mutableStateOf(true) }
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            when (event) {
-                Lifecycle.Event.ON_RESUME -> resumed = true
-                Lifecycle.Event.ON_PAUSE -> resumed = false
-                else -> Unit
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
-    }
-
-    fun currentClock(): String = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
-    var clockTime by remember { mutableStateOf(currentClock()) }
-    var minuteTick by remember { mutableStateOf(0L) }
-    LaunchedEffect(resumed) {
-        if (!resumed) return@LaunchedEffect
-        // 回前台立即刷新一次，再对齐整分钟边界等待
-        clockTime = currentClock()
-        minuteTick = System.currentTimeMillis()
-        while (true) {
-            val waitMs = (60_000L - System.currentTimeMillis() % 60_000L).coerceAtLeast(1_000L)
-            delay(waitMs)
-            clockTime = currentClock()
-            minuteTick = System.currentTimeMillis()
-        }
-    }
-
-    @Suppress("UNUSED_VARIABLE") val tick = minuteTick
     val sessionMinutes = ReaderStats.format(ReaderStats.sessionSeconds())
     val muted = color.copy(alpha = 0.65f)
     Row(
@@ -1093,14 +1077,24 @@ private fun BottomInfoBar(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
+            "本章 ${String.format(Locale.US, "%.2f%%", chapterPercent)}",
+            color = muted,
+            fontSize = 10.sp,
+            maxLines = 1,
+        )
+        Text(
+            "本书 ${String.format(Locale.US, "%.2f%%", percent)}",
+            color = muted,
+            fontSize = 10.sp,
+            maxLines = 1,
+        )
+        Text(
             "本次 $sessionMinutes",
             color = muted,
             fontSize = 10.sp,
             maxLines = 1,
             modifier = Modifier.clickable { onStatsClick() },
         )
-        Text(String.format(Locale.US, "%.2f%%", percent), color = muted, fontSize = 10.sp)
-        Text(clockTime, color = muted, fontSize = 10.sp)
     }
 }
 
