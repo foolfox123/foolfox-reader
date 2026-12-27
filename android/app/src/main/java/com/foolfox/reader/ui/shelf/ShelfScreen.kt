@@ -181,11 +181,11 @@ fun ShelfScreen(
         if (books.isEmpty()) {
             EmptyShelfHint(shelf = currentShelf)
         } else {
-            // 手机保持 3 列；仅宽屏设备（≥600dp / ≥800dp）增加列数，避免格子被拉得过大
+            // 窄屏（<400dp）保持 3 列；≥400dp 显示 4 列、≥800dp 显示 5 列，避免格子被拉得过大
             BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                 val columns = when {
                     maxWidth >= 800.dp -> 5
-                    maxWidth >= 600.dp -> 4
+                    maxWidth >= 400.dp -> 4
                     else -> 3
                 }
                 LazyVerticalGrid(
