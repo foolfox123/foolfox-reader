@@ -1,6 +1,6 @@
 # 狐狸阅读器 — 技术架构与 HarmonyOS 端移植指南
 
-> 基线版本：`Android 1.0.50`（versionCode 51，2026-12-26）
+> 基线版本：`Android 1.0.58`（versionCode 60，2026-12-27）
 > 用途：为后续 HarmonyOS 端（ArkTS + ArkUI + NAPI）提供可直接照做的架构、接口、参数与避坑清单。
 > 原则：**复用 `core/` 的 C++17 源码，只重写平台绑定层与 UI 层**，保证两端解析、编码、章节、进度口径一致。
 
@@ -183,7 +183,7 @@ harmony/entry/src/main/cpp/
 
 - 进度锚点 = `{chapterIndex: Int, charOffset: Long}`，其中 `charOffset` 是**全书 Unicode 码点偏移**（非字节、非 UTF-16 单元）。
 - `totalChars` = 末章 `charOffset` + 末章 `chapterLength()`（1.0.44 起新增 `chapterLength()`，不再复制末章全文）。
-- 阅读页百分比 = `page.endCharOffset / totalChars`；搜索命中百分比 = `hit.charOffset / totalChars`。两者同口径。
+- 阅读页本书进度 = `page.endCharOffset / totalChars`，末章末页强制 100%；本章进度 = 当前页位置 / 本章页数。搜索命中百分比 = `hit.charOffset / totalChars`，按命中点独立计算，不与阅读页进度强行拉齐（1.0.58 起）。
 - 进度落盘：60 秒节流 + 切页 / 离开阅读页 / 翻页提交强制落盘；`touchRead()` 更新最近阅读时间（书架排序依赖）。
 - 解析缓存签名：`v2:<fileSize>:<lastModified>`，文件变化自动重建；鸿蒙端沿用可复用已有缓存策略。
 
@@ -202,22 +202,22 @@ harmony/entry/src/main/cpp/
 
 ## 六、UI 规格与交互参数基线
 
-> 下表为 Android 1.0.44 实测确认值，鸿蒙端若要观感一致请直接采用。
+> 下表为 Android 1.0.58 实测确认值，鸿蒙端若要观感一致请直接采用。
 
 ### 6.1 阅读页
 
 | 项目 | 值 |
 |---|---|
 | 顶部留白 | 56 dp |
-| 底部信息栏高度 | 24 dp（左侧书名、中间百分比、右侧时间） |
+| 底部信息栏高度 | 24 dp（左「本章 xx.xx%」、中「本书 xx.xx%」、右「本次 x分」；1.0.58 起去掉时钟，随翻页重组刷新，无定时器；点「本次」弹统计浮层） |
 | 菜单触控区 | 屏幕中部，`size.height * 0.44f - side / 2f` 为中心 |
 | 正文绘制 | Canvas 逐字 `drawText`，字宽缓存 4096 LRU（键含字体、字号、**bold**） |
-| 行距 | 净空 0%~100%，默认 5%，每 5 一档；行高 = `fontSize × (1 + pct/100)` |
+| 行距 | 净空 0%~100%，默认 25%，每 5 一档；行高 = `fontSize × (1 + pct/100)` |
 | 段间距 | 固定 `(lineHeightPx - fontSizePx) * 1.2`，无下限 |
-| 每章首行 | `titleScale = 1.2`：字号与行高均为正文 1.2 倍，顶格、不做两端对齐，基线下方绘制下划线（继承正文 typeface / bold / 颜色） |
+| 每章首行 | `titleScale = 1.2`：字号与行高均为正文 1.2 倍，顶格、不做两端对齐，行后追加 0.5 倍正文行高留白（1.0.53 起无下划线；继承正文 typeface / bold / 颜色） |
 | 首行缩进 | 2 个全角空格（章首行除外） |
 | 标点避头尾 | 挤压法：行首禁则标点挤到当前行末尾（允许略超宽） |
-| 字号默认 / 边距默认 | 20 sp / 24 dp |
+| 字号默认 / 边距默认 | 20 sp / 25 dp（左右边距每 5 一档） |
 
 ### 6.2 翻页动画
 
@@ -246,26 +246,27 @@ harmony/entry/src/main/cpp/
 
 ### 6.4 文件导入与宽屏行宽
 
-- 书架「＋」不再扫描目录，改为系统文件选择器（Android SAF `ACTION_OPEN_DOCUMENT` 多选）；白名单 `.txt`/`.epub` → `books1`，`.ttf`/`.otf`/`.ttc` → `books1/fonts`；同名自动改名 `书名(1).ext`；一次性只读授权，不申请任何存储权限；应用启动自动扫描两个书架目录。
+- 书架「＋」弹「选择文件 / 选择文件夹」：选择文件走 Android SAF `ACTION_OPEN_DOCUMENT` 多选；选择文件夹走 `ACTION_OPEN_DOCUMENT_TREE`，递归限深 6 层、单次上限 500 个文件 / 1 GB，扁平化复制并带进度与取消；白名单 `.txt`/`.epub` → `books1`，`.ttf`/`.otf`/`.ttc` → `books1/fonts` 根目录；同名自动改名 `书名(1).ext`（不做同名同大小去重）；一次性只读授权，不申请任何存储权限、不取持久目录权限；应用启动自动扫描两个书架目录。
 - 正文排版宽度 `min(屏宽 - 左右边距×2, 360dp)`，水平居中（`extraLeftDp` 计入 `LayoutParams` 与绘制 `translateX`）；默认 20sp 下约 18 字/行，360dp 手机不触发，阔直板（如 Pura X View 440dp）行宽回到舒适区间。
 | 12 套主题 | 见 `ReadingTheme.kt`，默认 `READING_THEMES[2]` |
 
-### 6.4 可拖动滚动条
+### 6.5 可拖动滚动条
 
 目录页与搜索页共用 `DraggableScrollbarBox`：内容超出一屏才显示；静止 6 dp / 50% 透明度，拖动时 9 dp / 80%；32 dp 宽透明触控区（thumb 上下各 12 dp 容错）+ 拖动手势；位置按 `first.index * avgRow - first.offset` 计算；白色条。
 
-### 6.5 滑块与输入框
+### 6.6 滑块与输入框
 
 - 更多设置滑块（S1）：自定义 4×28 dp 白色竖线手柄 + 12 dp 圆角轨，外层保留 48 dp 触控区；Material3 1.3.1 的 `Slider` 本身不绘制刻度，无需处理 ticks。
 - 倒计时输入框：`Box(36.dp)` + `BasicTextField`（**不要用 `OutlinedTextField` 限高**，会裁掉文字）；白字 14 sp、白光标、无边框；仅正整数、默认 15、去前导 0、最多 8 位；空/0 提示「请输入正整数」；确认按钮 36 dp。
 - 更多设置面板底行：左「音量+ 上一页 / 音量− 下一页」、右 `v<versionName>`，均为 11 sp `#999999`。
 
-### 6.6 交互规则
+### 6.7 交互规则
 
 - 字号/行距/边距/主题/字体/加粗：面板内**预览不落盘**，确认才写偏好，取消完整还原（进入面板时保存 before 快照）。
 - 音量键翻页、字体加粗：字体加粗跟随字体面板的预览/确认/取消；音量键翻页开关点按即生效并落盘，**面板打开期间仍不翻页、只调音量**。
 - 字体加粗实现方式：`Paint.isFakeBoldText`（Skia 合成粗体），对已粗字体照常允许叠加；字宽缓存的 key 必须包含 `bold`。
-- 每章首行下划线：排版阶段给 `PageLine.isTitle` 打标；绘制时用 `titlePaint`（`textSize × 1.2`）按实测字宽绘制，并 `drawLine` 画下划线（偏移取 `fontMetrics.underlinePosition`，无效则 `textSize × 0.12`；线宽 `max(1, textSize × 0.06)`）；翻页层复用 `PageBody` 自动一致。
+- 每章首行样式：排版阶段给 `PageLine.isTitle` 打标；绘制时用 `titlePaint`（`textSize × 1.2`）按实测字宽绘制，排版时在标题行后追加 `lineHeightPx × 0.5` 留白（计入换页判断），不画下划线；翻页层复用 `PageBody` 自动一致。
+- 底部进度口径：本章进度按当前页位置、本书进度按 `endCharOffset`，末章末页强制 100%；搜索结果的 `percent` 仍按命中点 `charOffset` 独立计算。
 - 加密书架：生物识别优先，失败 3 次 / 锁定 / 不可用 → 降级数字口令（默认 `456`，明文存偏好）；书架切换与改密共用 `ShelfAuthGate`；改密成功不提示、不跳转，留在「更多设置」面板；倒计时输入 1–100 分钟跳系统时钟并尽量自动开始计时。
 
 ---
@@ -282,7 +283,7 @@ harmony/entry/src/main/cpp/
 | 字宽 LRU = 4096 | `WidthKey`（字体/字号/bold） | 逐字测量只做一次 |
 | 按需分页与整章预排 | `prepareTurnTarget` 一次排完整章，去掉两段式后台重排；仅滑块预览按需 `stopAfterOffset` 提前终止 | 跨章页列表始终完整，避免新章第一页卡顿与两段式补排尖峰 |
 | 硬件层翻页动画 | `graphicsLayer` 两页平移，无离屏 Bitmap | 逐帧不重绘文字；规避 P40 上 PingFang Heavy 翻页回退默认字体 |
-| 节流与暂停 | 进度 60s、统计暂停落盘、时钟后台停表 | 无后台轮询与无谓 IO |
+| 节流与暂停 | 进度 60s、统计暂停落盘；底栏无定时器，随翻页重组刷新 | 无后台轮询与无谓 IO |
 | 包体积 | `-Os -ffunction-sections -Wl,--gc-sections`、仅 `material-icons-core` 5 个图标 | `libreader-jni.so` 约 512 KB，正式包仅 `arm64-v8a` 约 4 MB |
 
 **明确不要做的回退**：

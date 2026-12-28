@@ -1,6 +1,6 @@
 # 接口说明
 
-> 基线：1.0.44。对外唯一绑定面是 `core/include/reader_core.h` 的 C 接口；所有字符串均为标准 UTF-8，返回字符串必须由 `reader_free()` 释放。
+> 基线：1.0.58（versionCode 60）。对外唯一绑定面是 `core/include/reader_core.h` 的 C 接口；所有字符串均为标准 UTF-8，返回字符串必须由 `reader_free()` 释放。
 > Android JNI / HarmonyOS NAPI 绑定层只需处理 C 字符串与码点数组，不接触 C++ 对象。
 > 注意：JNI 的 Modified UTF-8 与标准 UTF-8 不一致，绑定层应走 UTF-16 转换（见 `docs/HARMONY_PORT_GUIDE.md` 2.4）。
 
@@ -57,7 +57,7 @@
 - `format`：`.txt` 或 `.epub`
 - `encoding`：`UTF-8` / `UTF-16LE` / `UTF-16BE` / `GBK` / `BIG5`（EPUB 固定 UTF-8）
 - `charOffset`：章节首字符在全书文本中的**码点偏移**
-- `totalChars`：末章 `charOffset` + 末章章节长度，与搜索百分比、阅读页进度同口径
+- `totalChars`：末章 `charOffset` + 末章章节长度，与搜索百分比同口径；阅读页「本书进度」另按当前页末偏移计算，末章末页强制 100%
 - 失败返回 `{"error":"..."}`
 
 ## `reader_chapter_cps(path, index, out, capacity)`
@@ -146,7 +146,7 @@ Android 侧 `nativeSearchBookPage` 直接对应本接口；`ReaderViewModel` 以
 
 输出 `{"pageCount":1,"pages":[{"startCharOffset":0,"endCharOffset":120,"lines":[{"text":"第一行文本","x":16.0,"y":24.0,"charOffset":0}]}]}`。
 
-> 移动端实际排版见 `android/app/src/main/java/com/foolfox/reader/ui/reader/Typesetter.kt`：基于真实字体 `Paint.measureText` 逐字实测断行，带标点避头尾、字宽 LRU（4096）；每章首行以 `titleScale = 1.2` 加大并绘制下划线（顶格、不两端对齐），跳转面板预览用 `stopAfterOffset` 提前终止，跨章翻页一次排完整章。鸿蒙端按同一算法在 ArkTS 中实现。
+> 移动端实际排版见 `android/app/src/main/java/com/foolfox/reader/ui/reader/Typesetter.kt`：基于真实字体 `Paint.measureText` 逐字实测断行，带标点避头尾、字宽 LRU（4096）；每章首行以 `titleScale = 1.2` 加大、顶格、不两端对齐，标题后留 0.5 倍正文行高空白（1.0.53 起去掉下划线）；跳转面板预览用 `stopAfterOffset` 提前终止，跨章翻页一次排完整章。鸿蒙端按同一算法在 ArkTS 中实现。
 
 ## C++ 内部接口（绑定层可见）
 

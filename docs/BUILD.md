@@ -59,14 +59,14 @@ keyPassword=...
 
 3. 构建：
 
+仓库未附带 `gradlew` 脚本与 wrapper jar，使用本机 Gradle 8.13（位于 `android/.gradle-local/gradle-8.13`）；若系统默认 Java 不是 21，需显式设置 `JAVA_HOME`：
+
 ```bash
 cd android
-./gradlew assembleRelease
-# 或本机已安装 Gradle 8.13：
-gradle assembleRelease --offline --no-daemon
+JAVA_HOME=/c/Users/foolf/tools/jdk21 ./.gradle-local/gradle-8.13/bin/gradle assembleRelease --offline --no-daemon
 ```
 
-产物：`android/app/build/outputs/apk/release/app-release.apk`。
+产物：`android/app/build/outputs/apk/release/app-release.apk`（当前基线 SHA-256 `723355da…`，v2 证书 `ceb130de…`，与 `FoxReader_1.0.58.apk` 一致）。
 
 ### ABI 约定
 

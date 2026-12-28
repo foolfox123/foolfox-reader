@@ -55,8 +55,9 @@ harmony/
 *.keystore
 android/keystore.properties
 
-# 历史 APK 构建产物（发布时请上传到 GitHub Releases，不入库）
-/*.apk
+# 历史 APK 构建产物（统一归档在 archive/，发布时请上传到 GitHub Releases，不入库）
+*.apk
+/archive/
 
 # 根目录预览截图、交互原型与临时文件
 /*.png
