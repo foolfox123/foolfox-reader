@@ -825,6 +825,13 @@ class ReaderViewModel(
         _searchStatus.value = _searchStatus.value.copy(running = false)
     }
 
+    /** 进入搜索面板时清空上次结果，恢复空白新搜索状态。 */
+    fun clearSearch() {
+        cancelSearch()
+        _searchHits.value = emptyList()
+        _searchStatus.value = SearchStatus()
+    }
+
     /**
      * 流式全书搜索：后台按批拉取并追加到 searchHits，软上限 2000 条，全书开头起搜。
      * 新搜索、关闭搜索、点击结果跳转或 ViewModel 清除时自动取消旧任务。

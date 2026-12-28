@@ -175,11 +175,17 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
     var boldPreview by remember { mutableStateOf(fontBold) }
     // 音量键翻页开关：点按即落盘，不参与面板确认/取消；面板打开时仍由遮挡保护禁用
     var volumeKeyTurn by remember { mutableStateOf(ReaderPrefs.volumeKey(context)) }
+    // 左右手互换：点击分区整体对调，点按即落盘，不影响拖动与音量键方向
+    var tapSwap by remember { mutableStateOf(ReaderPrefs.tapSwap(context)) }
     val currentTypeface = remember(fontItem) { FontRepository.resolveTypeface(fontItem) }
     val previewTypeface = remember(fontPreview) { FontRepository.resolveTypeface(fontPreview) }
     // 面板实时预览页：参数变化时用新引擎重排，取当前阅读位置所在页
     var previewPage by remember { mutableStateOf<RenderedPage?>(null) }
     var searchVisible by remember { mutableStateOf(false) }
+    // 每次进入搜索面板都是干净的新搜索，统一清空上次结果（不论从菜单还是任一子面板进入）
+    LaunchedEffect(searchVisible) {
+        if (searchVisible) vm.clearSearch()
+    }
     var statsVisible by remember { mutableStateOf(false) }
     // 更多设置→倒计时：>100 时走加密口令验证后修改书架口令（验证通过留在阅读页，不跳转）
     var passwordVerifyTrigger by remember { mutableIntStateOf(0) }
@@ -579,11 +585,14 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                                 val cy = size.height * 0.44f - side / 2f
                                 val x = down.position.x
                                 val y = down.position.y
+                                // 左右手互换只影响点击分区方向；拖动与音量键方向保持不变
+                                val leftDir = if (tapSwap) 1 else -1
+                                val rightDir = -leftDir
                                 when {
-                                    x < cx -> tapTurn(-1)
-                                    y < cy && x < cx + side -> tapTurn(-1)
-                                    x >= cx + side -> tapTurn(1)
-                                    y >= cy + side && x > cx -> tapTurn(1)
+                                    x < cx -> tapTurn(leftDir)
+                                    y < cy && x < cx + side -> tapTurn(leftDir)
+                                    x >= cx + side -> tapTurn(rightDir)
+                                    y >= cy + side && x > cx -> tapTurn(rightDir)
                                     else -> menuVisible = true
                                 }
                             }
@@ -700,10 +709,15 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     extraLeftDp = vm.contentLeftOffsetDp,
                     currentFontName = fontItem.displayName,
                     volumeKeyTurn = volumeKeyTurn,
+                    tapSwap = tapSwap,
                     onVolumeKeyChange = {
                         volumeKeyTurn = it
                         ReaderPrefs.saveVolumeKey(context, it)
                     }, // 即时落盘；面板打开时仍由遮挡保护禁用音量键翻页
+                    onTapSwapChange = {
+                        tapSwap = it
+                        ReaderPrefs.saveTapSwap(context, it)
+                    }, // 即时落盘，只影响点击分区方向
                     // 左右边距每 5dp 一档：与行距同样在回调里圆整，不依赖 Slider 内部 steps 吸附
                     onMarginChange = { leftMargin = (Math.round(it / 5f) * 5f).coerceIn(0f, 100f) },
                     // 行距每 5 一档：不依赖 Slider 内部 steps 吸附，把回调值圆整到最近的 5 的倍数
@@ -758,7 +772,8 @@ fun ReaderScreen(book: BookEntity, onBack: () -> Unit) {
                     lineSpacing = lineSpacingExtra,
                     bold = fontBold,
                     extraLeftDp = vm.contentLeftOffsetDp,
-                    onPreview = { fontSize = it }, // 拖滑块只实时预览字号
+                    // 字号强制整数档（12~36），拖滑块只实时预览字号，松手才重排
+                    onPreview = { fontSize = Math.round(it).toFloat().coerceIn(12f, 36f) },
                     onConfirm = {
                         vm.updateLayout(fontSize, lineSpacingExtra, leftMargin, fontItem)
                         ReaderPrefs.saveLayout(context, fontSize, lineSpacingExtra, leftMargin)

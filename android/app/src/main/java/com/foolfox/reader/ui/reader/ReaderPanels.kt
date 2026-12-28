@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.rememberDraggableState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -43,7 +44,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
+import androidx.compose.material3.SliderState
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.TextButton
@@ -61,10 +62,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
-import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
@@ -87,18 +89,59 @@ import androidx.compose.foundation.text.KeyboardOptions
 import java.util.Locale
 import com.foolfox.reader.data.FontRepository
 
-/** 深灰面板上的黑白滑块配色：白色填充/圆点，深灰轨道，无虚线刻度。 */
+/**
+ * 深灰面板统一滑块（B 方案 · 自绘圆点）：
+ * 4dp 细轨（未激活 #666666 / 激活白色，圆角端头、无 gap、无末端停点、无刻度）+ 20dp 白色圆点 thumb，按压不形变。
+ * Material3 1.3 默认 thumb 为 4×44dp 竖条、轨道 16dp 且 Track 不暴露轨高，故自绘 thumb/track；
+ * 触控热区、点击轨道跳转、steps 吸附仍由 Slider 核心负责。
+ */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun monoSliderColors() = SliderDefaults.colors(
-    thumbColor = Color.White,
-    activeTrackColor = Color.White,
-    inactiveTrackColor = Color(0xFF666666),
-    activeTickColor = Color.Transparent,
-    inactiveTickColor = Color.Transparent,
-    disabledThumbColor = Color(0xFF999999),
-    disabledActiveTrackColor = Color(0xFF666666),
-    disabledInactiveTrackColor = Color(0xFF555555),
-)
+private fun MonoSlider(
+    value: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    valueRange: ClosedFloatingPointRange<Float> = 0f..1f,
+    steps: Int = 0,
+    onValueChangeFinished: (() -> Unit)? = null,
+) {
+    Slider(
+        value = value,
+        onValueChange = onValueChange,
+        modifier = modifier,
+        onValueChangeFinished = onValueChangeFinished,
+        steps = steps,
+        valueRange = valueRange,
+        thumb = { MonoThumb() },
+        track = { state -> MonoTrack(state) },
+    )
+}
+
+/** 20dp 白色圆点 thumb：自绘，避免 M3 默认竖条与按压形变。 */
+@Composable
+private fun MonoThumb() {
+    Box(Modifier.size(20.dp).background(Color.White, CircleShape))
+}
+
+/** 4dp 细轨：整条 #666666 圆角轨 + 左侧白色激活段；无 gap、无停点、无刻度。 */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun MonoTrack(state: SliderState) {
+    val span = state.valueRange.endInclusive - state.valueRange.start
+    val fraction = if (span > 0f) {
+        ((state.value - state.valueRange.start) / span).coerceIn(0f, 1f)
+    } else 0f
+    Canvas(Modifier.fillMaxWidth().height(4.dp)) {
+        val h = size.height
+        drawRoundRect(Color(0xFF666666), size = Size(size.width, h), cornerRadius = CornerRadius(h / 2f, h / 2f))
+        val activeW = size.width * fraction
+        if (activeW > 0f) {
+            // 激活段很短时圆角半径随宽度收缩，避免圆角颠倒
+            val r = minOf(activeW, h) / 2f
+            drawRoundRect(Color.White, size = Size(activeW, h), cornerRadius = CornerRadius(r, r))
+        }
+    }
+}
 
 /**
  * 面板通用顶部工具栏：返回(取消) + 可选标题 + 可选搜索。
@@ -186,29 +229,83 @@ private fun ColumnScope.PreviewArea(
     }
 }
 
-/** 目录页：章节列表，当前章高亮。 */
+/** 目录页：顶部章节标题查找框 + 章节列表，当前章与首个匹配章共用 #565656 高亮。 */
 @Composable
 fun DirectoryPanel(chapters: List<ChapterInfo>, current: Int, onSelect: (Int) -> Unit, onDismiss: () -> Unit) {
-    // 打开目录时把当前章滚到列表顶部（仿 anyview）：用 listState 做一次性定位。
-    val listState = rememberLazyListState()
-    LaunchedEffect(current) {
-        listState.scrollToItem(current.coerceAtLeast(0))
+    val context = LocalContext.current
+    val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val imm = remember(context) {
+        context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
     }
+    // 目录页不自动弹键盘，点输入框才弹；关闭面板时兜底收起，避免键盘残留到阅读页
+    fun hideIme() {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+        if (view.windowToken != null) imm?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+    DisposableEffect(Unit) {
+        onDispose { hideIme() }
+    }
+
+    // 打开目录时把当前章滚到列表顶部（仿 anyview）；输入关键词后滚到首个包含匹配项，
+    // 清空或无匹配时静默滚回当前章。
+    val listState = rememberLazyListState()
+    var query by remember { mutableStateOf("") }
+    val matchIndex = if (query.isBlank()) -1 else chapters.indexOfFirst {
+        it.title.contains(query.trim(), ignoreCase = true)
+    }
+    LaunchedEffect(query, matchIndex, current, chapters.size) {
+        if (chapters.isEmpty()) return@LaunchedEffect
+        val target = if (query.isNotBlank() && matchIndex >= 0) matchIndex else current
+        listState.scrollToItem(target.coerceIn(0, chapters.lastIndex))
+    }
+
     PanelShell("目录", onDismiss) {
-        DraggableScrollbarBox(listState = listState, thumbColor = Color.White) {
-            LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
-                itemsIndexed(chapters) { index, ch ->
-                    val selected = index == current
+        Column(modifier = Modifier.fillMaxSize()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .height(40.dp)
+                    .background(Color(0xFF444444), RoundedCornerShape(4.dp)),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (query.isEmpty()) {
                     Text(
-                        ch.title,
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(if (selected) Color(0xFF565656) else Color.Transparent)
-                            .clickable { onSelect(index) }
-                            .padding(12.dp),
+                        "查找章节标题",
+                        color = Color(0xFFAAAAAA),
+                        fontSize = 14.sp,
+                        modifier = Modifier.padding(horizontal = 10.dp),
                     )
+                }
+                BasicTextField(
+                    value = query,
+                    onValueChange = { query = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                    cursorBrush = SolidColor(Color.White),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                )
+            }
+            Box(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                DraggableScrollbarBox(listState = listState, thumbColor = Color.White) {
+                    LazyColumn(state = listState, modifier = Modifier.fillMaxSize()) {
+                        itemsIndexed(chapters) { index, ch ->
+                            val selected = index == current || (query.isNotBlank() && index == matchIndex)
+                            Text(
+                                ch.title,
+                                color = Color.White,
+                                fontSize = 16.sp,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(if (selected) Color(0xFF565656) else Color.Transparent)
+                                    .clickable { onSelect(index) }
+                                    .padding(12.dp),
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -255,7 +352,7 @@ fun JumpPanel(
         preview = onPreview(committed)
     }
 
-    Column(modifier = Modifier.fillMaxSize().background(panelBg)) {
+    Column(modifier = Modifier.fillMaxSize().background(panelBg).navigationBarsPadding()) {
         // 顶部工具栏（深灰，无标题）：返回 + 搜索
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
@@ -320,12 +417,11 @@ fun JumpPanel(
                     slider = t.toFloat(); committed = t
                 }.padding(horizontal = 12.dp),
             )
-            Slider(
+            MonoSlider(
                 value = slider,
                 onValueChange = { slider = it },
                 onValueChangeFinished = { committed = liveTarget() },
                 valueRange = 0f..maxIndex.toFloat(),
-                colors = monoSliderColors(),
                 modifier = Modifier.weight(1f),
             )
             Text(
@@ -342,9 +438,9 @@ fun JumpPanel(
 /**
  * 更多设置页（仿 Anyview，与主题/字体面板同构）：
  * 上半屏正文实时预览 + 下半屏深灰面板。
- * 保留左右边距、行间距、选择字体、音量键翻页、倒计时。
+ * 保留左右边距、行间距、选择字体、左右手互换、音量键翻页、倒计时。
  * 左右边距/行距拖动仅实时预览；点正文预览区确认，点返回箭头取消（恢复进面板前的值）。
- * 音量键翻页开关点按即生效并瞬时落盘，不参与确认/取消；字体加粗已迁至「选择字体」面板。
+ * 音量键翻页、左右手互换开关点按即生效并瞬时落盘，不参与确认/取消；字体加粗已迁至「选择字体」面板。
  * 倒计时栏输入 1~100 设系统倒计时（分钟），>100 走加密口令验证后修改书架口令。
  * 已移除字体颜色、背景颜色、使用背景图片、阴影颜色、阴影大小、下划线（用户确认不需要）。
  */
@@ -360,7 +456,9 @@ fun MoreSettingsPanel(
     extraLeftDp: Float = 0f,
     currentFontName: String,
     volumeKeyTurn: Boolean,
+    tapSwap: Boolean = false,
     onVolumeKeyChange: (Boolean) -> Unit,
+    onTapSwapChange: (Boolean) -> Unit = {},
     onMarginChange: (Float) -> Unit,
     onLineSpacingChange: (Float) -> Unit,
     onSelectFont: () -> Unit,
@@ -378,7 +476,7 @@ fun MoreSettingsPanel(
         }
     }
     val panelBg = Color(0xFF333333)
-    Column(modifier = Modifier.fillMaxSize().background(panelBg)) {
+    Column(modifier = Modifier.fillMaxSize().background(panelBg).navigationBarsPadding()) {
         // 顶部工具栏（深灰，无标题）：返回(取消) + 搜索
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
@@ -395,7 +493,7 @@ fun MoreSettingsPanel(
             onClick = onConfirm,
         )
 
-        // 下半屏：深灰设置面板（固定 6 行，用 Column 避免 LazyColumn 测量与组合开销）
+        // 下半屏：深灰设置面板（固定 7 行，用 Column 避免 LazyColumn 测量与组合开销）
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -406,6 +504,15 @@ fun MoreSettingsPanel(
             // 行距每 5 一档由 onLineSpacingChange 回调统一吸附（见 ReaderScreen），Slider 本身保持连续
             SettingSliderRow("行间距(%)", lineSpacing, 0f..100f, onLineSpacingChange)
             SettingTextRow("选择字体", currentFontName, onClick = onSelectFont)
+            // 左右手互换：标签在左、开关在右，单行整宽，即时落盘
+            Row(
+                Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text("左右手互换", color = Color.White, fontSize = 15.sp)
+                CompactSwitch(checked = tapSwap, onChange = onTapSwapChange)
+            }
             // 音量键翻页：标签在左、开关在右，单行整宽
             Row(
                 Modifier.fillMaxWidth().padding(vertical = 3.dp),
@@ -422,7 +529,13 @@ fun MoreSettingsPanel(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text("音量+ 上一页 / 音量− 下一页", color = Color(0xFF999999), fontSize = 11.sp, maxLines = 1)
+                Text(
+                    "菜单/面板打开时音量键都可调音量",
+                    color = Color(0xFF999999),
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    modifier = Modifier.weight(1f),
+                )
                 Text("v$versionName", color = Color(0xFF999999), fontSize = 11.sp, maxLines = 1)
             }
         }
@@ -452,7 +565,7 @@ fun ThemePanel(
     onSearch: () -> Unit,
 ) {
     val panelBg = Color(0xFF333333)
-    Column(modifier = Modifier.fillMaxSize().background(panelBg)) {
+    Column(modifier = Modifier.fillMaxSize().background(panelBg).navigationBarsPadding()) {
         // 顶部工具栏（深灰）
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
@@ -584,7 +697,7 @@ fun FontSelectPanel(
     onSearch: () -> Unit,
 ) {
     val panelBg = Color(0xFF333333)
-    Column(modifier = Modifier.fillMaxSize().background(panelBg)) {
+    Column(modifier = Modifier.fillMaxSize().background(panelBg).navigationBarsPadding()) {
         // 顶部工具栏（深灰，无标题）：返回(取消) + 搜索
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
@@ -667,7 +780,7 @@ fun FontPanel(
     val fontRange = 12f..36f
     // 滑块值本地保存：拖动只动滑块，松手才提交预览重排（避免拖动中反复重排整章）。
     var slider by remember(fontSize) { mutableStateOf(fontSize) }
-    Column(modifier = Modifier.fillMaxSize().background(panelBg)) {
+    Column(modifier = Modifier.fillMaxSize().background(panelBg).navigationBarsPadding()) {
         // 顶部工具栏（深灰，无标题）：返回 + 搜索
         PanelTopBar(background = panelBg, onBack = onCancel, backLabel = "取消", onSearch = onSearch)
 
@@ -699,12 +812,13 @@ fun FontPanel(
                     onPreview(next)
                 }.padding(horizontal = 10.dp, vertical = 6.dp),
             )
-            Slider(
+            MonoSlider(
                 value = slider,
-                onValueChange = { slider = it },
+                // 12~36sp 共 25 档：steps=24（间隔数），回调再圆整杜绝浮点残留
+                onValueChange = { slider = Math.round(it).toFloat().coerceIn(12f, 36f) },
                 onValueChangeFinished = { onPreview(slider) },
                 valueRange = fontRange,
-                colors = monoSliderColors(),
+                steps = 24,
                 modifier = Modifier.weight(1f).padding(horizontal = 12.dp),
             )
             Text(
@@ -716,6 +830,12 @@ fun FontPanel(
                     slider = next
                     onPreview(next)
                 }.padding(horizontal = 10.dp, vertical = 2.dp),
+            )
+            Text(
+                slider.toInt().toString(),
+                color = Color(0xFFBBBBBB),
+                fontSize = 14.sp,
+                modifier = Modifier.width(28.dp),
             )
         }
     }
@@ -736,8 +856,7 @@ private fun SettingTextRow(label: String, value: String, onClick: (() -> Unit)? 
     }
 }
 
-/** 紧凑单行滑块：标签 + 滑轨 + 数值，缩短竖线与轨道但保留 48dp 触控热区。 */
-@OptIn(ExperimentalMaterial3Api::class)
+/** 紧凑单行滑块：标签 + 圆点滑轨 + 数值，与字号/跳转滑块统一样式（B 圆点）。 */
 @Composable
 private fun SettingSliderRow(
     label: String,
@@ -751,42 +870,21 @@ private fun SettingSliderRow(
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Text(label, color = Color.White, fontSize = 15.sp, modifier = Modifier.width(76.dp))
-        Slider(
+        MonoSlider(
             value = value,
             onValueChange = onChange,
             valueRange = range,
             modifier = Modifier.weight(1f),
-            colors = monoSliderColors(),
-            // S1：仅缩短竖线与轨道（handle 4×28dp、轨 12dp），外层保持 Slider 默认 48dp 触控高度
-            thumb = {
-                Box(
-                    Modifier
-                        .size(width = 4.dp, height = 28.dp)
-                        .background(Color.White)
-                )
-            },
-            track = { sliderState ->
-                val fraction = (sliderState.value - sliderState.valueRange.start) /
-                    (sliderState.valueRange.endInclusive - sliderState.valueRange.start)
-                Canvas(Modifier.fillMaxWidth().height(12.dp)) {
-                    val h = size.height
-                    val radius = CornerRadius(h / 2f, h / 2f)
-                    drawRoundRect(Color(0xFF666666), size = Size(size.width, h), cornerRadius = radius)
-                    val activeW = size.width * fraction.coerceIn(0f, 1f)
-                    if (activeW > 0f) {
-                        drawRoundRect(Color.White, size = Size(activeW, h), cornerRadius = radius)
-                    }
-                    // 轨道末端小圆点（延续原版观感）
-                    val dotR = 2.dp.toPx()
-                    drawCircle(
-                        Color.White,
-                        radius = dotR,
-                        center = Offset(size.width - dotR - 2.dp.toPx(), h / 2f),
-                    )
-                }
-            },
         )
-        Text(value.toInt().toString(), fontSize = 14.sp, color = Color(0xFFBBBBBB), modifier = Modifier.width(24.dp))
+        // 32dp + 单行：三位数「100」在 14sp 下需约 27dp，原 24dp 会折成两行
+        Text(
+            value.toInt().toString(),
+            fontSize = 14.sp,
+            color = Color(0xFFBBBBBB),
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(32.dp),
+        )
     }
 }
 
@@ -814,49 +912,60 @@ private fun CompactSwitch(checked: Boolean, onChange: (Boolean) -> Unit) {
 private fun CountdownRow(onSubmit: (String) -> Unit) {
     val context = LocalContext.current
     var input by remember { mutableStateOf("15") }
-    Row(
-        Modifier.fillMaxWidth().padding(vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text("倒计时", color = Color.White, fontSize = 14.sp, modifier = Modifier.width(76.dp))
-        // 定高 36dp 的无边框输入框，与「确认」按钮等高；避免 Material3 OutlinedTextField 的 56dp 最小高度撑高整行
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .height(36.dp)
-                .background(Color(0xFF444444), RoundedCornerShape(4.dp)),
-            contentAlignment = Alignment.CenterStart,
+    // 320dp 窄屏（内容宽 < 300dp）或大字体时收窄标签到 60dp 给提示让位，常规屏仍与上方 76dp 列对齐
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val labelWidth = if (maxWidth < 300.dp) 60.dp else 76.dp
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
         ) {
-            BasicTextField(
-                value = input,
-                onValueChange = { raw ->
-                    val digits = raw.filter { it.isDigit() }
-                    input = when {
-                        digits.isEmpty() -> ""
-                        digits.all { it == '0' } -> "0"
-                        else -> digits.trimStart('0').take(8)
+            Text("倒计时", color = Color.White, fontSize = 14.sp, modifier = Modifier.width(labelWidth))
+            // 缩短为 64dp 的无边框输入框，剩余空间让给右侧两行提醒；与「确认」等高 36dp
+            Box(
+                modifier = Modifier
+                    .width(64.dp)
+                    .height(36.dp)
+                    .background(Color(0xFF444444), RoundedCornerShape(4.dp)),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                BasicTextField(
+                    value = input,
+                    onValueChange = { raw ->
+                        val digits = raw.filter { it.isDigit() }
+                        input = when {
+                            digits.isEmpty() -> ""
+                            digits.all { it == '0' } -> "0"
+                            else -> digits.trimStart('0').take(8)
+                        }
+                    },
+                    singleLine = true,
+                    textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
+                    cursorBrush = SolidColor(Color.White),
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
+                )
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.Center,
+            ) {
+                Text("≤100倒计时", color = Color(0xFF999999), fontSize = 11.sp, maxLines = 1)
+                Text(">100改密码", color = Color(0xFF999999), fontSize = 11.sp, maxLines = 1)
+            }
+            TextButton(
+                onClick = {
+                    val n = input.toLongOrNull()
+                    if (n == null || n <= 0L) {
+                        Toast.makeText(context, "请输入正整数", Toast.LENGTH_SHORT).show()
+                    } else {
+                        onSubmit(input)
                     }
                 },
-                singleLine = true,
-                textStyle = TextStyle(color = Color.White, fontSize = 14.sp),
-                cursorBrush = SolidColor(Color.White),
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp),
-            )
+                modifier = Modifier.height(36.dp),
+                contentPadding = PaddingValues(horizontal = 8.dp),
+            ) { Text("确认", color = Color.White, fontSize = 14.sp) }
         }
-        TextButton(
-            onClick = {
-                val n = input.toLongOrNull()
-                if (n == null || n <= 0L) {
-                    Toast.makeText(context, "请输入正整数", Toast.LENGTH_SHORT).show()
-                } else {
-                    onSubmit(input)
-                }
-            },
-            modifier = Modifier.height(36.dp),
-            contentPadding = PaddingValues(horizontal = 10.dp),
-        ) { Text("确认", color = Color.White, fontSize = 14.sp) }
     }
 }
 
@@ -985,6 +1094,13 @@ fun SearchPanel(
     }
 
     var text by remember { mutableStateOf(TextFieldValue("")) }
+    val focusRequester = remember { FocusRequester() }
+    // 进入搜索面板即聚焦并弹出软键盘，直接可输入关键词
+    LaunchedEffect(Unit) {
+        focusRequester.requestFocus()
+        if (keyboardController != null) keyboardController.show()
+        else if (view.windowToken != null) imm?.showSoftInput(view, 0)
+    }
     val doSearch = {
         hideIme()
         onSearch(text.text)
@@ -1007,7 +1123,7 @@ fun SearchPanel(
                 value = text,
                 onValueChange = { text = it },
                 placeholder = { Text("在书籍中搜索", color = Color(0xFFAAAAAA), fontSize = 14.sp) },
-                modifier = Modifier.weight(1f),
+                modifier = Modifier.weight(1f).focusRequester(focusRequester),
                 singleLine = true,
                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                 keyboardActions = KeyboardActions(onSearch = { doSearch() }),

@@ -5,9 +5,9 @@ import com.foolfox.reader.data.FontRepository
 import java.io.File
 
 /**
- * 阅读设置持久化（SharedPreferences）：字号 / 行距 / 左右边距 / 主题 / 字体 / 音量键翻页 / 字体加粗 / 加密书架口令。
+ * 阅读设置持久化（SharedPreferences）：字号 / 行距 / 左右边距 / 主题 / 字体 / 音量键翻页 / 左右手互换 / 字体加粗 / 加密书架口令。
  * 字号/行距/边距/主题/字体在用户「确认」时写入，面板内拖动只预览不落盘；
- * 音量键翻页与字体加粗两个开关点按即生效并即时落盘，不参与确认/取消。
+ * 音量键翻页、左右手互换与字体加粗开关点按即生效并即时落盘，不参与确认/取消。
  * 加密书架口令默认 "456"，仅通过验证后可修改，无恢复默认入口。
  */
 object ReaderPrefs {
@@ -19,13 +19,16 @@ object ReaderPrefs {
     private const val KEY_FONT_NAME = "font_name"
     private const val KEY_FONT_FILE = "font_file"
     private const val KEY_VOLUME_KEY = "use_volume_key"
+    private const val KEY_TAP_SWAP = "tap_swap"
     private const val KEY_FONT_BOLD = "font_bold"
     private const val KEY_SHELF_PASSWORD = "shelf_password"
 
     private fun sp(context: Context) =
         context.applicationContext.getSharedPreferences(NAME, Context.MODE_PRIVATE)
 
-    fun fontSize(context: Context): Float = sp(context).getFloat(KEY_FONT_SIZE, 20f)
+    /** 字号 12~36sp，每 1sp 一档；旧存档可能存过小数，读取时圆整到最近整数档。 */
+    fun fontSize(context: Context): Float =
+        Math.round(sp(context).getFloat(KEY_FONT_SIZE, 20f)).toFloat().coerceIn(12f, 36f)
 
     /** 行距百分比（净空占字号比例）：0~100，默认 25。旧版本可能存过负值，读取时夹到 0。 */
     fun lineSpacing(context: Context): Float =
@@ -52,6 +55,9 @@ object ReaderPrefs {
     /** 音量键翻页：默认开（与 Anyview 一致）。 */
     fun volumeKey(context: Context): Boolean = sp(context).getBoolean(KEY_VOLUME_KEY, true)
 
+    /** 左右手互换（点击翻页分区整体对调）：默认关。 */
+    fun tapSwap(context: Context): Boolean = sp(context).getBoolean(KEY_TAP_SWAP, false)
+
     /** 字体加粗（Skia 合成粗体）：默认关。 */
     fun fontBold(context: Context): Boolean = sp(context).getBoolean(KEY_FONT_BOLD, false)
 
@@ -64,8 +70,9 @@ object ReaderPrefs {
     }
 
     fun saveLayout(context: Context, fontSize: Float, lineSpacing: Float, margin: Float) {
+        val normalizedFont = Math.round(fontSize).toFloat().coerceIn(12f, 36f)
         sp(context).edit()
-            .putFloat(KEY_FONT_SIZE, fontSize)
+            .putFloat(KEY_FONT_SIZE, normalizedFont)
             .putFloat(KEY_LINE_SPACING, lineSpacing)
             .putFloat(KEY_MARGIN, margin)
             .apply()
@@ -84,6 +91,10 @@ object ReaderPrefs {
 
     fun saveVolumeKey(context: Context, enabled: Boolean) {
         sp(context).edit().putBoolean(KEY_VOLUME_KEY, enabled).apply()
+    }
+
+    fun saveTapSwap(context: Context, enabled: Boolean) {
+        sp(context).edit().putBoolean(KEY_TAP_SWAP, enabled).apply()
     }
 
     fun saveFontBold(context: Context, enabled: Boolean) {

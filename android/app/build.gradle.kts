@@ -21,12 +21,12 @@ android {
         applicationId = "com.foolfox.reader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 60
-        versionName = "1.0.58"
+        versionCode = 61
+        versionName = "1.0.59"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
-        // 正式版仅保留 arm64-v8a
+        // 正式版仅保留 arm64-v8a（测试包再加 x86_64 便于模拟器验证）
         ndk {
             abiFilters += listOf("arm64-v8a")
         }

@@ -66,7 +66,7 @@ cd android
 JAVA_HOME=/c/Users/foolf/tools/jdk21 ./.gradle-local/gradle-8.13/bin/gradle assembleRelease --offline --no-daemon
 ```
 
-产物：`android/app/build/outputs/apk/release/app-release.apk`（当前基线 SHA-256 `723355da…`，v2 证书 `ceb130de…`，与 `FoxReader_1.0.58.apk` 一致）。
+产物：`android/app/build/outputs/apk/release/app-release.apk`（当前基线 SHA-256 `93803e2c…`，v2 证书 `ceb130de…`，与 `FoxReader_1.0.59.apk` 一致）。
 
 ### ABI 约定
 
