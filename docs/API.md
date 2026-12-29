@@ -1,6 +1,6 @@
 # 接口说明
 
-> 基线：1.0.59（versionCode 61）。对外唯一绑定面是 `core/include/reader_core.h` 的 C 接口；所有字符串均为标准 UTF-8，返回字符串必须由 `reader_free()` 释放。
+> 基线：1.0.60（versionCode 62）。对外唯一绑定面是 `core/include/reader_core.h` 的 C 接口；所有字符串均为标准 UTF-8，返回字符串必须由 `reader_free()` 释放。
 > Android JNI / HarmonyOS NAPI 绑定层只需处理 C 字符串与码点数组，不接触 C++ 对象。
 > 注意：JNI 的 Modified UTF-8 与标准 UTF-8 不一致，绑定层应走 UTF-16 转换（见 `docs/HARMONY_PORT_GUIDE.md` 2.4）。
 

@@ -28,12 +28,13 @@ class ShelfViewModel(private val repo: BookRepository) : ViewModel() {
     /** 重新扫描 books1/ 与 books2/，返回新增本数（供 UI 反馈）。 */
     suspend fun scanBooks(): Int = repo.scanBooks().added
 
-    /** 从系统文件选择器导入书籍或字体，返回导入结果。 */
+    /** 从系统文件选择器导入书籍或字体，返回导入结果；书籍落入 targetShelf，字体固定 books1/fonts。 */
     suspend fun importFiles(
         uris: List<Uri>,
         onProgress: ((index: Int, total: Int, name: String) -> Unit)? = null,
         shouldCancel: (() -> Boolean)? = null,
-    ): BookRepository.ImportResult = repo.importUris(uris, onProgress, shouldCancel)
+        targetShelf: String = BookRepository.SHELF_BOOKS1,
+    ): BookRepository.ImportResult = repo.importUris(uris, onProgress, shouldCancel, targetShelf)
 
     /** 递归收集目录树中的可导入文件 URI。 */
     fun collectTree(treeUri: Uri): BookRepository.TreeCollectResult = repo.collectTreeFiles(treeUri)

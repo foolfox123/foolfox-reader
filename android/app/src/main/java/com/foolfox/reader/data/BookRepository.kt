@@ -155,10 +155,13 @@ class BookRepository(private val context: Context) {
         uris: List<Uri>,
         onProgress: ((index: Int, total: Int, name: String) -> Unit)? = null,
         shouldCancel: (() -> Boolean)? = null,
+        targetShelf: String = SHELF_BOOKS1,
     ): ImportResult = withContext(Dispatchers.IO) {
         val root = context.getExternalFilesDir(null)
             ?: return@withContext ImportResult(failed = uris.size)
-        val booksDir = File(root, SHELF_BOOKS1).apply { mkdirs() }
+        // 书籍按当前所在书架落盘；字体目录始终固定 books1/fonts，避免「选择字体」读不到
+        val shelfName = if (targetShelf in SHELVES) targetShelf else SHELF_BOOKS1
+        val booksDir = File(root, shelfName).apply { mkdirs() }
         val fontsDir = File(root, FontRepository.FONT_DIR).apply { mkdirs() }
         var imported = 0
         var renamed = 0

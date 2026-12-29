@@ -101,6 +101,8 @@ fun ShelfScreen(
     var showCloseDialog by remember { mutableStateOf(false) }
     var verifyTrigger by remember { mutableIntStateOf(0) }
     var treeImportState by remember { mutableStateOf<TreeImportProgress?>(null) }
+    // 拉起选择器时捕获当前书架，避免选文件期间重组导致导入目标漂移
+    var importTargetShelf by remember { mutableStateOf(BookRepository.SHELF_BOOKS1) }
     val importCancel = remember { AtomicBoolean(false) }
     val scope = rememberCoroutineScope()
     // 各厂商/卓易通文件选择器对 MIME 过滤支持不一，统一放行选择、在导入时严格按扩展名白名单校验。
@@ -109,7 +111,7 @@ fun ShelfScreen(
     ) { uris ->
         if (uris.isEmpty()) return@rememberLauncherForActivityResult
         scope.launch {
-            val result = vm.importFiles(uris)
+            val result = vm.importFiles(uris, targetShelf = importTargetShelf)
             vm.scanBooks()
             val msg = buildString {
                 appendImportSummary(this, result.imported, result.renamed, result.rejected, result.failed)
@@ -140,6 +142,7 @@ fun ShelfScreen(
                     treeImportState = TreeImportProgress(i, total, name, collected.capped)
                 },
                 shouldCancel = { importCancel.get() },
+                targetShelf = importTargetShelf,
             )
             treeImportState = null
             vm.scanBooks()
@@ -167,8 +170,8 @@ fun ShelfScreen(
     ) {
         ShelfTopBar(
             shelf = currentShelf,
-            onPickFiles = { importLauncher.launch(arrayOf("*/*")) },
-            onPickFolder = { treeLauncher.launch(null) },
+            onPickFiles = { importTargetShelf = currentShelf; importLauncher.launch(arrayOf("*/*")) },
+            onPickFolder = { importTargetShelf = currentShelf; treeLauncher.launch(null) },
             onTitleClick = {
                 if (currentShelf == BookRepository.SHELF_BOOKS1) {
                     verifyTrigger++
@@ -520,7 +523,7 @@ private fun EmptyShelfHint(shelf: String) {
             if (shelf == BookRepository.SHELF_BOOKS1) {
                 "点右上角 + 导入书籍或字体\n支持 TXT / EPUB / TTF / OTF / TTC\n也可放入 Android/data/com.foolfox.reader/files/books1"
             } else {
-                "点右上角 + 导入书籍（进公开书架）\n或放入 Android/data/com.foolfox.reader/files/books2"
+                "点右上角 + 导入书籍\n或放入 Android/data/com.foolfox.reader/files/books2"
             },
             textAlign = TextAlign.Center,
             color = Color(0xFF6B4423),

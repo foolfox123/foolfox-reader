@@ -1,6 +1,6 @@
 # 已知限制与架构决策
 
-> 基线：1.0.59（versionCode 61）。早期「阶段 1」文档中关于字宽估算、手动切换编码、页面缓存的描述已过时，以本文与 [docs/HARMONY_PORT_GUIDE.md](HARMONY_PORT_GUIDE.md) 为准。
+> 基线：1.0.60（versionCode 62）。早期「阶段 1」文档中关于字宽估算、手动切换编码、页面缓存的描述已过时，以本文与 [docs/HARMONY_PORT_GUIDE.md](HARMONY_PORT_GUIDE.md) 为准。
 
 ## 核心架构决策
 

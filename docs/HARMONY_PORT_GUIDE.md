@@ -1,6 +1,6 @@
 # 狐狸阅读器 — 技术架构与 HarmonyOS 端移植指南
 
-> 基线版本：`Android 1.0.59`（versionCode 61，2026-12-28）
+> 基线版本：`Android 1.0.60`（versionCode 62，2026-12-29）
 > 用途：为后续 HarmonyOS 端（ArkTS + ArkUI + NAPI）提供可直接照做的架构、接口、参数与避坑清单。
 > 原则：**复用 `core/` 的 C++17 源码，只重写平台绑定层与 UI 层**，保证两端解析、编码、章节、进度口径一致。
 
@@ -202,7 +202,7 @@ harmony/entry/src/main/cpp/
 
 ## 六、UI 规格与交互参数基线
 
-> 下表为 Android 1.0.59 实测确认值，鸿蒙端若要观感一致请直接采用。
+> 下表为 Android 1.0.60 实测确认值，鸿蒙端若要观感一致请直接采用。
 
 ### 6.1 阅读页
 
@@ -246,7 +246,7 @@ harmony/entry/src/main/cpp/
 
 ### 6.4 文件导入与宽屏行宽
 
-- 书架「＋」弹「选择文件 / 选择文件夹」：选择文件走 Android SAF `ACTION_OPEN_DOCUMENT` 多选；选择文件夹走 `ACTION_OPEN_DOCUMENT_TREE`，递归限深 6 层、单次上限 500 个文件 / 1 GB，扁平化复制并带进度与取消；白名单 `.txt`/`.epub` → `books1`，`.ttf`/`.otf`/`.ttc` → `books1/fonts` 根目录；同名自动改名 `书名(1).ext`（不做同名同大小去重）；一次性只读授权，不申请任何存储权限、不取持久目录权限；应用启动自动扫描两个书架目录。
+- 书架「＋」弹「选择文件 / 选择文件夹」：选择文件走 Android SAF `ACTION_OPEN_DOCUMENT` 多选；选择文件夹走 `ACTION_OPEN_DOCUMENT_TREE`，递归限深 6 层、单次上限 500 个文件 / 1 GB，扁平化复制并带进度与取消；白名单 `.txt`/`.epub` → 当前所在书架（`books1` 或 `books2`），`.ttf`/`.otf`/`.ttc` → 固定 `books1/fonts` 根目录；同名自动改名 `书名(1).ext`（不做同名同大小去重）；一次性只读授权，不申请任何存储权限、不取持久目录权限；应用启动自动扫描两个书架目录。
 - 正文排版宽度 `min(屏宽 - 左右边距×2, 360dp)`，水平居中（`extraLeftDp` 计入 `LayoutParams` 与绘制 `translateX`）；默认 20sp 下约 18 字/行，360dp 手机不触发，阔直板（如 Pura X View 440dp）行宽回到舒适区间。
 | 12 套主题 | 见 `ReadingTheme.kt`，默认 `READING_THEMES[2]` |
 
